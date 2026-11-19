@@ -167,3 +167,9 @@ Os modelos daquele job leem direto no `gerar.py`:
 ```bash
 python gerar.py --cvae caminho/cvae_privado.pt --difusao caminho/difusao.pt --flag pathmnist
 ```
+
+## Aprendizado federado com imagens sintéticas
+
+O fluxo sem DP com geradores locais CVAE + difusão, clientes/servidor Flower,
+particionamento IID ou Dirichlet e cache por cliente está descrito em [FEDERADO.md](FEDERADO.md).
+Os parâmetros ficam em `config_federado.json`; execute `python3 federado.py`.

@@ -4,3 +4,6 @@ numpy>=1.24
 matplotlib>=3.7
 # só para BACKBONE=dinov2_vitb14 (pesos offline do dataset); o ViT-S/14 vem do torch.hub e não precisa dele
 timm==1.0.15
+# API ClientApp/ServerApp compatível com a referência federada.
+flwr[simulation]==1.18.0
+flwr-datasets==0.6.0
