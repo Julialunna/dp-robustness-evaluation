@@ -27,6 +27,7 @@ def main():
     device = device_for(cfg)
     print(f"Configuração: {config_path}", flush=True)
     print(f"Dados de treino: {'sintéticos' if cfg['use_synthetic'] else 'reais (sem geração)'}", flush=True)
+    print(f"Entrada do classificador: {cfg['input_space']}", flush=True)
     print(f"Dispositivo: {device}; GPUs Ray por cliente: {cfg['client_gpus']}", flush=True)
     print(f"Simulação: até {parallel} cliente(s) simultâneo(s).", flush=True)
     print(f"Diretório de saída: {cfg['output']}", flush=True)
@@ -38,16 +39,21 @@ def main():
         print(f"GPU disponível no processo principal: {torch.cuda.get_device_name(device)}", flush=True)
     root = experiment_dir(cfg)
 
-    # Metadados definem a CNN antes de os clientes gerarem imagens.
+    # Metadados definem a saída do classificador antes da preparação dos clientes.
     metadata = dados.metadados(cfg["dataset"], cfg["data"])
     classes = int(metadata["n_classes"])
     channels = int(metadata["n_channels"])
+    if cfg["input_space"] == "embeddings":
+        from federado_modelo import classifier_spec
+        spec = classifier_spec(cfg, channels, classes)
+        print(f"MLP: {[spec['input_dim'], *spec['hidden_dims'], classes]}, "
+              f"dropout {spec['dropout']}; backbone congelado {spec['backbone']}", flush=True)
     #cria diretório para essa execução 
     run_dir = root / "runs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir.mkdir(parents=True)
     atomic_json(run_dir / "config.json", cfg)
 
-    if cfg["use_synthetic"]:
+    if cfg["use_synthetic"] or cfg["input_space"] == "embeddings":
         import extrator
 
         # Prepara o cache do backbone para evitar downloads paralelos nos workers.

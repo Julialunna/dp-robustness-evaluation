@@ -1,4 +1,4 @@
-"""CNN de imagens, serialização Flower e avaliação em dados reais."""
+"""CNN de imagens ou MLP de embeddings, serialização Flower e métricas."""
 import numpy as np
 import torch
 from torch import nn
@@ -18,16 +18,61 @@ class Images(Dataset):
         return x, int(self.labels[i])
 
 
-def loader(images, labels, batch, shuffle=False, seed=0):
-    return DataLoader(Images(images, labels), batch_size=batch, shuffle=shuffle,
+class Embeddings(Dataset):
+    """Mantém os vetores float32 na escala DINOv2, sem transformação de pixels."""
+    def __init__(self, embeddings, labels):
+        self.embeddings, self.labels = embeddings, labels
+
+    def __len__(self):
+        return len(self.labels)
+
+    def __getitem__(self, i):
+        return torch.from_numpy(np.array(self.embeddings[i], dtype=np.float32, copy=True)), int(self.labels[i])
+
+
+def loader(images, labels, batch, shuffle=False, seed=0, input_space="images"):
+    dataset = Embeddings if input_space == "embeddings" else Images
+    return DataLoader(dataset(images, labels), batch_size=batch, shuffle=shuffle,
                       generator=torch.Generator().manual_seed(seed))
 
 
-def model(channels, classes, width):
+def model_cnn(channels, classes, width):
     return nn.Sequential(nn.Conv2d(channels, width, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
         nn.Conv2d(width, width * 2, 3, padding=1), nn.ReLU(), nn.MaxPool2d(2),
         nn.Conv2d(width * 2, width * 4, 3, padding=1), nn.ReLU(), nn.AdaptiveAvgPool2d(1),
         nn.Flatten(), nn.Linear(width * 4, classes))
+
+
+def model_mlp(input_dim, classes, hidden_dims, dropout):
+    layers = [nn.LayerNorm(input_dim)]
+    previous = input_dim
+    for width in hidden_dims:
+        layers.extend([nn.Linear(previous, width), nn.LayerNorm(width), nn.GELU(), nn.Dropout(dropout)])
+        previous = width
+    layers.append(nn.Linear(previous, classes))
+    return nn.Sequential(*layers)
+
+
+# Compatibilidade com os testes e chamadas anteriores que importam a CNN como model.
+model = model_cnn
+
+
+def classifier_spec(cfg, channels, classes):
+    if cfg.get("input_space", "images") == "images":
+        return {"type": "cnn", "input_space": "images", "channels": channels,
+                "width": cfg["classifier_width"], "classes": classes}
+    from extrator import DIMS
+    return {"type": "mlp", "input_space": "embeddings", "classes": classes,
+            "input_dim": DIMS[cfg["generator"]["backbone"]],
+            "backbone": cfg["generator"]["backbone"],
+            "hidden_dims": cfg["mlp"]["hidden_dims"], "dropout": cfg["mlp"]["dropout"]}
+
+
+def build_model(cfg, channels, classes):
+    spec = classifier_spec(cfg, channels, classes)
+    if spec["type"] == "cnn":
+        return model_cnn(channels, classes, cfg["classifier_width"])
+    return model_mlp(spec["input_dim"], classes, spec["hidden_dims"], spec["dropout"])
 
 
 def get_weights(net):

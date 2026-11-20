@@ -10,7 +10,7 @@ from flwr.server.strategy import FedAvg
 from artefatos import atomic_json, atomic_write
 from federado_dados import load_real_split
 from federado_gerador import device_for
-from federado_modelo import evaluate, get_weights, loader, model, set_weights
+from federado_modelo import build_model, classifier_spec, evaluate, get_weights, loader, set_weights
 
 
 class StrictFedAvg(FedAvg):
@@ -57,8 +57,18 @@ def make_server_app(cfg, root, channels, classes, run_dir):
         device = device_for(cfg)
         torch.manual_seed(cfg["seed"])
         random.seed(cfg["seed"])
-        net = model(channels, classes, cfg["classifier_width"]).to(device)
-        validation = loader(*load_real_split(cfg, "val", cfg["limit_eval"]), cfg["batch_size"])
+        net = build_model(cfg, channels, classes).to(device)
+        input_space = cfg.get("input_space", "images")
+
+        def real_loader(split):
+            if input_space == "embeddings":
+                from federado_embeddings import real_embeddings
+                inputs, labels = real_embeddings(cfg, root, split)
+            else:
+                inputs, labels = load_real_split(cfg, split, cfg["limit_eval"])
+            return loader(inputs, labels, cfg["batch_size"], input_space=input_space)
+
+        validation = real_loader("val")
         # O teste é aberto após treino, validação centralizada e validações locais finais.
         history = {}
 
@@ -80,11 +90,12 @@ def make_server_app(cfg, root, channels, classes, run_dir):
         def on_evaluate_success(server_round):
             if server_round != cfg["rounds"]:
                 return
-            test = loader(*load_real_split(cfg, "test", cfg["limit_eval"]), cfg["batch_size"])
+            test = real_loader("test")
             test_loss, test_metrics = evaluate(net, test, device)
             checkpoint = {"state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()},
                           "channels": channels, "classes": classes,
-                          "width": cfg["classifier_width"], "config": cfg}
+                          "width": cfg["classifier_width"], "config": cfg,
+                          "model_spec": classifier_spec(cfg, channels, classes)}
             atomic_write(Path(run_dir) / "classifier.pt", lambda fh: torch.save(checkpoint, fh))
             record_round(server_round, {"test_loss": test_loss, "status": "completed",
                                        **{f"test_{name}": value for name, value in test_metrics.items()}})
