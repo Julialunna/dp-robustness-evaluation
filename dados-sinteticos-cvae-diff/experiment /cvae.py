@@ -1,6 +1,6 @@
 """cvae.py: estágio 1, um CVAE (autoencoder variacional condicional) que aprende p(embedding | classe).
 
-Arquitetura e perda do dp_FL (dp_FL/dp_cvae.py), sem DP:
+Arquitetura e perda do dp_FL (dp_FL/dp_cvae.py), com DP opcional no treino:
   encoder  [x, onehot(y)] -> 2 camadas ReLU de largura `oculta` -> (mu, logvar), de dimensão `latente`;
   decoder  [z, onehot(y)] -> max(oculta // 2, latente) -> oculta -> D;
   perda    MSE somada nas D dimensões + beta * KL, média no lote.
@@ -101,38 +101,56 @@ def perda_validacao(model, X, y, beta, device, lote=4096):
 
 
 def treinar(Xtr, ytr, Xva, yva, n_classes, latente=32, oculta=256, epocas=30, lote=256, lr=1e-3, beta=1.0, seed=0,
-            device="cpu", log=print):
+            device="cpu", log=print, dp=None):
     """Treina nos embeddings do treino; devolve (modelo da melhor época na validação, histórico, melhor época)."""
     torch.manual_seed(seed)
     model = CVAE(Xtr.shape[1], n_classes, latente, oculta).to(device)
     model.media.copy_(torch.as_tensor(Xtr.mean(0), device=device))
     model.desvio.copy_(torch.as_tensor(Xtr.std(0) + 1e-6, device=device))
+    use_dp = dp is not None and dp.get("enabled", False)
     opt = torch.optim.Adam(model.parameters(), lr=lr)
     Xt, yt = torch.as_tensor(Xtr, device=device), torch.as_tensor(ytr, device=device)
     g = torch.Generator().manual_seed(seed)
+    train_model = model
+    if use_dp:
+        from opacus import PrivacyEngine
+        from torch.utils.data import DataLoader, TensorDataset
+
+        batches = DataLoader(TensorDataset(Xt, yt), batch_size=lote, shuffle=True, generator=g)
+        train_model, opt, private_loader = PrivacyEngine().make_private_with_epsilon(
+            module=model, optimizer=opt, data_loader=batches,
+            target_epsilon=dp["epsilon"], target_delta=dp["delta"], epochs=epocas,
+            max_grad_norm=dp["max_grad_norm"])
     hist, melhor, melhor_ep, estado = [], math.inf, 0, None
     for ep in range(1, epocas + 1):
         t0 = time.time()
-        model.train()
-        perm = torch.randperm(len(Xt), generator=g).to(device)
-        soma = 0.0
-        for i in range(0, len(perm), lote):
-            idx = perm[i:i + lote]
-            xb = model.padroniza(Xt[idx])
-            x_hat, mu, logvar = model(xb, yt[idx])
+        train_model.train()
+        if use_dp:
+            batches = private_loader
+        else:
+            perm = torch.randperm(len(Xt), generator=g).to(device)
+            batches = ((Xt[perm[i:i + lote]], yt[perm[i:i + lote]]) for i in range(0, len(perm), lote))
+        soma = count = 0
+        for xb, yb in batches:
+            xb = model.padroniza(xb.to(device))
+            x_hat, mu, logvar = train_model(xb, yb.to(device))
             rec, kl = termos(x_hat, xb, mu, logvar)
-            loss = (rec + beta * kl).mean()
+            # Poisson pode gerar um lote vazio: soma zero permite o passo privado com ruído.
+            loss = (rec + beta * kl).mean() if len(yb) else (rec + beta * kl).sum()
             opt.zero_grad(set_to_none=True)
             loss.backward()
             opt.step()
-            soma += loss.item() * len(idx)
+            soma += loss.item() * len(yb)
+            count += len(yb)
         val, r2 = perda_validacao(model, Xva, yva, beta, device)
-        hist.append({"epoca": ep, "treino_perda": soma / len(perm), "val_perda": val, "val_r2": r2,
+        hist.append({"epoca": ep, "treino_perda": soma / max(count, 1), "val_perda": val, "val_r2": r2,
                      "segundos": time.time() - t0})
         if val < melhor:
             melhor, melhor_ep, estado = val, ep, copy.deepcopy(model.state_dict())
-        log(f"  CVAE época {ep:3d}/{epocas}  treino {soma / len(perm):9.3f}  val {val:9.3f} (R² {r2:.3f})  "
+        log(f"  CVAE época {ep:3d}/{epocas}  treino {soma / max(count, 1):9.3f}  val {val:9.3f} (R² {r2:.3f})  "
             f"{time.time() - t0:5.1f} s")
+    if use_dp:
+        train_model.to_standard_module()
     model.load_state_dict(estado)
     return model.eval(), hist, melhor_ep
 

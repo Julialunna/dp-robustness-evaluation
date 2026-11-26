@@ -71,15 +71,19 @@ def make_server_app(cfg, root, channels, classes, run_dir):
         validation = real_loader("val")
         # O teste é aberto após treino, validação centralizada e validações locais finais.
         history = {}
+        final_parameters = None
 
         def record_round(server_round, values):
             history.setdefault(server_round, {"round": server_round}).update(values)
-            atomic_json(Path(run_dir) / "metrics.json", [history[r] for r in sorted(history)])
+            atomic_json(Path(run_dir) / "history.json", [history[r] for r in sorted(history)])
 
         def evaluate_fn(server_round, parameters, config):
+            nonlocal final_parameters
             if server_round > 0 and history.get(server_round, {}).get("status") != "trained":
                 raise RuntimeError(f"Rodada {server_round} não teve agregação bem-sucedida.")
             set_weights(net, parameters)
+            if server_round == cfg["rounds"]:
+                final_parameters = [array.copy() for array in parameters]
             loss, metrics = evaluate(net, validation, device)
             record = {"val_loss": loss, **{f"val_{name}": value for name, value in metrics.items()}}
             if server_round == 0:
@@ -90,15 +94,23 @@ def make_server_app(cfg, root, channels, classes, run_dir):
         def on_evaluate_success(server_round):
             if server_round != cfg["rounds"]:
                 return
+            if final_parameters is None:
+                raise RuntimeError("Pesos globais finais ainda não foram avaliados após a agregação")
+            set_weights(net, final_parameters)
             test = real_loader("test")
             test_loss, test_metrics = evaluate(net, test, device)
+            final_metrics = {"test_loss": test_loss,
+                             **{f"test_{name}": value for name, value in test_metrics.items()}}
+            if cfg.get("robustness", {}).get("enabled", False):
+                from federado_robustez import evaluate_robustness
+                final_metrics["robustness"] = evaluate_robustness(net, cfg, root, test_loss, test_metrics)
             checkpoint = {"state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()},
                           "channels": channels, "classes": classes,
                           "width": cfg["classifier_width"], "config": cfg,
                           "model_spec": classifier_spec(cfg, channels, classes)}
             atomic_write(Path(run_dir) / "classifier.pt", lambda fh: torch.save(checkpoint, fh))
-            record_round(server_round, {"test_loss": test_loss, "status": "completed",
-                                       **{f"test_{name}": value for name, value in test_metrics.items()}})
+            atomic_json(Path(run_dir) / "metric.json", final_metrics)
+            record_round(server_round, {"status": "completed", **final_metrics})
 
         strategy = StrictFedAvg(record_round=record_round, on_evaluate_success=on_evaluate_success,
             initial_parameters=ndarrays_to_parameters(get_weights(net)),

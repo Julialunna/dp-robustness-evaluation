@@ -9,7 +9,7 @@ serão discutidos; sua implementação não significa aprovação da revisão.
   `build_model()` passou a delegar a construção para essas funções.
 - `classifier_spec()` continua retornando somente a descrição da arquitetura.
 - `model` permanece como alias de `model_cnn` para os testes e chamadas antigos.
-- Próximo item a discutir: `build_model()`.
+- A lista original foi apresentada até `synthetic_path()`; o item seguinte é `cached_synthetic()`.
 
 ## Lista de funções criadas ou alteradas
 
@@ -42,12 +42,41 @@ Também foram alterados `config_federado.json` e `FEDERADO.md` e criado
 
 ## CVAE utilizado
 
-`experiment /cvae.py` não foi modificado. Seu SHA-256 é igual ao de
-`dados-sinteticos-cvae-diff/cvae.py`:
+Na implementação inicial de embeddings, `experiment /cvae.py` era idêntico ao
+`dados-sinteticos-cvae-diff/cvae.py`, com SHA-256:
 
 ```text
 638a6b1a2dc850ee74b8c265ad2d494ef9ee500b78da4f80c30cca64b5a2f00b
 ```
 
-O fluxo chama `cvae.treinar()` e `CVAE.gerar()` originais. Cada cliente treina
-seus próprios pesos; a nova saída salva os embeddings antes da difusão.
+Depois foi acrescentado DP opcional somente em `cvae.treinar()`: Opacus envolve
+o CVAE completo para treino privado com Adam (LR 0.001). Arquitetura, perda, normalização, checkpoint e
+`CVAE.gerar()` foram mantidos. Com DP desativada, pesos, perdas e época escolhida
+foram comparados com a versão original e permaneceram idênticos. Cada cliente
+treina seus próprios pesos; a saída salva os embeddings antes da difusão.
+
+Funções alteradas para essa opção: `cvae.treinar()` (ramo DP),
+`federado_gerador.prepare_client()` (repassa `generator.dp`),
+`federado_dados.load_config()` (validação) e `experiment_dir()` (assinatura do cache).
+Opacus foi acrescentado ao `requirements.txt`; não há novas métricas nem artefatos.
+
+## Acréscimo: robustez somente na última rodada
+
+Solicitado depois da revisão original. CVAE, agregação FedAvg, pesos do DINOv2,
+MLP e estratégia de treino permanecem com suas implementações existentes.
+
+| Arquivo | Função | Alteração |
+| --- | --- | --- |
+| `extrator.py` | `_um_lote()` | Ruído opcional em float32 e clipping na resolução original, resize para 224x224 e normalização ImageNet. |
+| `extrator.py` | `extrair()` | Sigma/seed opcionais e gerador local de ruído, sem alterar o caminho limpo. |
+| `federado_embeddings.py` | `real_embeddings()` | Corrupção restrita ao teste centralizado; caches separados por sigma/seed e versão `gaussian_pre_resize_v3`. |
+| `federado_dados.py` | `load_config()` | Opções de robustez validadas; habilitação ausente equivale a false. |
+| `federado_robustez.py` | `evaluate_robustness()` | Nova avaliação das condições e diferenças contra o teste limpo, sem treino. |
+| `server.py` | `evaluate_fn()` | Guarda cópia dos parâmetros globais recebidos após a agregação final. |
+| `server.py` | `on_evaluate_success()` | Usa os pesos finais para o teste limpo e robustez, somente após a última rodada. |
+
+`config_federado.json` habilita explicitamente os sigmas 0, 0.08, 0.16 e 0.28,
+preservando o `use_synthetic: false` que já estava no arquivo. `tests/test_robustez.py`
+verifica pré-processamento, caches, sementes, pesos finais e execução somente na
+rodada 20. Os testes anteriores definem a robustez como desativada para exercitar
+o comportamento anterior, independentemente da configuração escolhida para o job.

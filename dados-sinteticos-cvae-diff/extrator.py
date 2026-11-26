@@ -62,28 +62,37 @@ def construir(nome, data_dir, device):
 
 
 @torch.no_grad()
-def _um_lote(model, imagens, device):
+def _um_lote(model, imagens, device, sigma=0.0, noise_rng=None):
     """(n, H, W[, C]) uint8 -> (n, D) float32."""
     x = torch.from_numpy(np.ascontiguousarray(imagens)).to(device).float().div_(255.0)
     x = x.unsqueeze(1) if x.dim() == 3 else x.permute(0, 3, 1, 2)
     if x.size(1) == 1:
         x = x.repeat(1, 3, 1, 1)
+    if sigma > 0:
+        # Ruído independente por pixel/canal na resolução original, em float32 [0,1].
+        noise = noise_rng.standard_normal(tuple(x.shape), dtype=np.float32)
+        x = (x + sigma * torch.from_numpy(noise).to(device)).clamp_(0.0, 1.0)
     if x.shape[-2:] != (224, 224):
         x = F.interpolate(x, size=(224, 224), mode="bilinear", align_corners=False)
     x = (x - MEAN.to(device)) / STD.to(device)
     return model(x).float().cpu()
 
 
-def extrair(model, imagens, device, lote=256, rotulo=""):
+def extrair(model, imagens, device, lote=256, rotulo="", sigma=0.0, noise_seed=0):
     """(N, H, W[, C]) uint8 -> (N, D) float32, em lotes, com progresso no log."""
+    if not np.isfinite(sigma) or sigma < 0:
+        raise ValueError("sigma deve ser finito e não negativo")
+    # RNG local: não altera as sementes globais do treino e independe do lote.
+    noise_options = ({"sigma": float(sigma), "noise_rng": np.random.default_rng(noise_seed)}
+                     if sigma > 0 else {})
     out, t0 = [], time.monotonic()
     ultimo_log = t0
     for k, i in enumerate(range(0, len(imagens), lote)):
         if k == 0:
             with _etapa(f"embeddings {rotulo}: primeiro lote de {min(lote, len(imagens))} imagens em {device}"):
-                out.append(_um_lote(model, imagens[i:i + lote], device))
+                out.append(_um_lote(model, imagens[i:i + lote], device, **noise_options))
         else:
-            out.append(_um_lote(model, imagens[i:i + lote], device))
+            out.append(_um_lote(model, imagens[i:i + lote], device, **noise_options))
         agora = time.monotonic()
         if rotulo and (k == 0 or agora - ultimo_log >= 30 or i + lote >= len(imagens)):
             print(f"  embeddings {rotulo}: {min(i + lote, len(imagens))}/{len(imagens)} ({agora - t0:.0f} s)",

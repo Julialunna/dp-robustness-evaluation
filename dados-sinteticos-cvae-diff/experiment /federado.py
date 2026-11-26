@@ -67,7 +67,7 @@ def main():
         backend_config={"init_args": {"num_cpus": ceil(parallel * client_cpus)},
                         "client_resources": {"num_cpus": client_cpus, "num_gpus": cfg["client_gpus"]}})
     if not (run_dir / "classifier.pt").exists():
-        raise RuntimeError(f"Simulação sem checkpoint final válido. Consulte {run_dir / 'metrics.json'}")
+        raise RuntimeError(f"Simulação sem checkpoint final válido. Consulte {run_dir / 'history.json'}")
     print(f"Resultados: {run_dir}")
 
 

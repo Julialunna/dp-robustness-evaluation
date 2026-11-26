@@ -1,7 +1,7 @@
 {
   
   "dataset": "pathmnist", "size": 64, "data": "dataset",
-  "output": "/output", "auto_download": true, "use_synthetic": true,
+  "output": "/output", "auto_download": true, "use_synthetic": false,
   "input_space": "embeddings",
   "seed": 42, "num_clients": 5, "partition": "dirichlet", "alpha": 1.0,
   "min_client_size": 2, "limit_train": 0, "limit_eval": 0,
@@ -10,7 +10,11 @@
   "classifier_width": 32, "client_cpus": 1, "client_gpus": 1.0,
   "mlp": {"hidden_dims": [512, 256, 128], "dropout": 0.2, "weight_decay": 0.0001},
   "max_parallel_clients": 1,
+  "robustness": {
+    "enabled": true, "sigmas": [0.0, 0.08, 0.16, 0.28], "noise_seed": 42
+  },
   "generator": {
+    "dp": {"enabled": true, "epsilon": 5.0, "delta": 1e-5, "max_grad_norm": 3.0},
     "backbone": "dinov2_vits14", "embedding_batch": 128, "validation_fraction": 0.1,
     "cvae_epochs": 30, "latent": 32, "hidden": 256,
     "cvae_batch": 256, "cvae_lr": 0.001, "beta": 1.0,

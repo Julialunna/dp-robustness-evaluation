@@ -51,7 +51,8 @@ class EmbeddingTests(unittest.TestCase):
         self.cfg = load_config(Path(__file__).resolve().parents[1] / "config_federado.json")
         self.cfg.update(data=str(self.folder), output=str(self.folder / "output"), auto_download=False,
                         device="cpu", client_gpus=0.0, size=8, num_clients=2, partition="iid",
-                        rounds=2, batch_size=4, local_epochs=1)
+                        rounds=2, batch_size=4, local_epochs=1, use_synthetic=True,
+                        robustness={"enabled": False})
         self.cfg["mlp"].update(hidden_dims=[16, 8], dropout=0.2)
         self.cfg["generator"].update(cvae_epochs=1, hidden=8, latent=2, cvae_batch=4)
         rng = np.random.default_rng(19)
@@ -76,6 +77,7 @@ class EmbeddingTests(unittest.TestCase):
 
     def test_config_and_mlp_support_small_batches_and_weight_roundtrip(self):
         cfg = load_config(Path(__file__).resolve().parents[1] / "config_federado.json")
+        cfg["robustness"]["enabled"] = False
         net = build_model(cfg, 3, 3)
         widths = [(m.in_features, m.out_features) for m in net if isinstance(m, torch.nn.Linear)]
         self.assertEqual(widths, [(384, 512), (512, 256), (256, 128), (128, 3)])
@@ -95,6 +97,7 @@ class EmbeddingTests(unittest.TestCase):
         path = self.folder / "config.json"
         cfg = copy.deepcopy(self.cfg)
         del cfg["input_space"]
+        cfg["robustness"]["enabled"] = False
         path.write_text(json.dumps(cfg))
         self.assertEqual(load_config(path)["input_space"], "images")
         for keys, value in [(('input_space',), 'bad'), (('mlp', 'hidden_dims'), [0]),
@@ -254,10 +257,14 @@ class EmbeddingTests(unittest.TestCase):
         self.assertEqual(split_calls.count(("test", None)), 1)
         # Duas extrações de treino, uma val central, duas val locais, um test central.
         self.assertEqual(self.extract.call_count, 6)
-        records = json.loads((run / "metrics.json").read_text())
+        records = json.loads((run / "history.json").read_text())
         self.assertEqual([r["status"] for r in records], ["initial", "trained", "completed"])
         self.assertEqual(set(records[-1]["client_validation"]), {"client_000", "client_001"})
         self.assertIn("test_f1_macro", records[-1])
+        summary = json.loads((run / "metric.json").read_text())
+        self.assertEqual(set(summary), {"test_loss", "test_accuracy",
+                                        "test_balanced_accuracy", "test_f1_macro"})
+        self.assertEqual(summary, {name: records[-1][name] for name in summary})
         checkpoint = torch.load(run / "classifier.pt", map_location="cpu", weights_only=False)
         self.assertEqual(checkpoint["model_spec"], classifier_spec(self.cfg, 3, 3))
         restored = build_model(checkpoint["config"], checkpoint["channels"], checkpoint["classes"])

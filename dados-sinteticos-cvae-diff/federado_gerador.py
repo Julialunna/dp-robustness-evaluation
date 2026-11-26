@@ -1,11 +1,7 @@
-"""Treina uma vez CVAE + difusão local e gera uma imagem por rótulo real."""
+"""CVAE local: gera embeddings ou, com difusão, imagens; uma amostra por rótulo real."""
 import numpy as np
 import torch
 
-import cvae
-import difusao
-import extrator
-import gerar
 import dados
 from artefatos import atomic_write
 
@@ -15,6 +11,9 @@ def device_for(cfg):
 
 
 def prepare_client(cfg, cid, images, labels, folder):
+    import cvae
+    import extrator
+
     target = folder / "synthetic.npz"
     g, device, seed = cfg["generator"], device_for(cfg), cfg["seed"] + cid
     print(f"Cliente {cid}: preparando gerador para {len(labels)} imagens em {device}", flush=True)
@@ -28,14 +27,32 @@ def prepare_client(cfg, cid, images, labels, folder):
             validation.extend(indices[:nv])
     va = np.asarray(validation, dtype=np.int64)
     tr = np.setdiff1d(np.arange(len(labels)), va)
+    if not len(va):
+        raise ValueError(f"Cliente {cid}: dados insuficientes para validação interna do CVAE")
     nc = len(dados.nomes_das_classes(cfg["dataset"], cfg["data"]))
     backbone = extrator.construir(g["backbone"], cfg["data"], device)
     embeddings = extrator.extrair(backbone, images, device, lote=g["embedding_batch"], rotulo=f"cliente {cid}")
     del backbone
-    print(f"Cliente {cid}: treinando gerador sem DP", flush=True)
+    privacy = "com DP" if g.get("dp", {}).get("enabled", False) else "sem DP"
+    print(f"Cliente {cid}: treinando gerador {privacy}", flush=True)
     model, _, _ = cvae.treinar(embeddings[tr], labels[tr], embeddings[va], labels[va], nc,
         latente=g["latent"], oculta=g["hidden"], epocas=g["cvae_epochs"], lote=g["cvae_batch"],
-        lr=g["cvae_lr"], beta=g["beta"], seed=seed, device=device)
+        lr=g["cvae_lr"], beta=g["beta"], seed=seed, device=device, dp=g.get("dp"))
+    if cfg.get("input_space", "images") == "embeddings":
+        y = rng.permutation(labels).astype(np.int64)
+        synthetic = model.gerar(torch.as_tensor(y), gerador=torch.Generator().manual_seed(seed),
+                                lote=g["cvae_batch"]).numpy().astype(np.float32)
+        target = folder / "synthetic_embeddings.npz"
+        atomic_write(target, lambda fh: np.savez_compressed(fh, embeddings=synthetic, labels=y))
+        del model
+        if device.startswith("cuda"):
+            torch.cuda.empty_cache()
+        return
+
+    # A difusão só é importada e executada no modo de imagens sintéticas.
+    import difusao
+    import gerar
+
     mean, std = embeddings[tr].mean(0), embeddings[tr].std(0) + 1e-6
     normalized = ((embeddings - mean) / std).astype(np.float32)
     channels = 1 if images.ndim == 3 else images.shape[-1]

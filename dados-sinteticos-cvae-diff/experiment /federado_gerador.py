@@ -33,10 +33,11 @@ def prepare_client(cfg, cid, images, labels, folder):
     backbone = extrator.construir(g["backbone"], cfg["data"], device)
     embeddings = extrator.extrair(backbone, images, device, lote=g["embedding_batch"], rotulo=f"cliente {cid}")
     del backbone
-    print(f"Cliente {cid}: treinando gerador sem DP", flush=True)
+    privacy = "com DP" if g.get("dp", {}).get("enabled", False) else "sem DP"
+    print(f"Cliente {cid}: treinando gerador {privacy}", flush=True)
     model, _, _ = cvae.treinar(embeddings[tr], labels[tr], embeddings[va], labels[va], nc,
         latente=g["latent"], oculta=g["hidden"], epocas=g["cvae_epochs"], lote=g["cvae_batch"],
-        lr=g["cvae_lr"], beta=g["beta"], seed=seed, device=device)
+        lr=g["cvae_lr"], beta=g["beta"], seed=seed, device=device, dp=g.get("dp"))
     if cfg.get("input_space", "images") == "embeddings":
         y = rng.permutation(labels).astype(np.int64)
         synthetic = model.gerar(torch.as_tensor(y), gerador=torch.Generator().manual_seed(seed),

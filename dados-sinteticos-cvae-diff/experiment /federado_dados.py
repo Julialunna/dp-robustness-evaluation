@@ -1,4 +1,4 @@
-"""Partições reproduzíveis e caches de imagens/embeddings por cliente; sem DP."""
+"""Partições reproduzíveis e caches de imagens/embeddings por cliente."""
 import hashlib
 import json
 import math
@@ -38,6 +38,39 @@ def load_config(path):
                 raise ValueError(f"mlp.{key} deve ser um número finito não negativo")
         if mlp["dropout"] >= 1:
             raise ValueError("mlp.dropout deve ser menor que 1")
+    robustness = cfg.setdefault("robustness", {})
+    if not isinstance(robustness, dict):
+        raise ValueError("robustness deve ser um objeto de configuração")
+    robustness.setdefault("enabled", False)
+    robustness.setdefault("sigmas", [0.0, 0.08, 0.16, 0.28])
+    robustness.setdefault("noise_seed", cfg["seed"])
+    if not isinstance(robustness["enabled"], bool):
+        raise ValueError("robustness.enabled deve ser true ou false")
+    sigmas = robustness["sigmas"]
+    if (not isinstance(sigmas, list) or not sigmas
+            or any(isinstance(s, bool) or not isinstance(s, (int, float))
+                   or not math.isfinite(s) or s < 0 for s in sigmas)):
+        raise ValueError("robustness.sigmas deve conter números finitos não negativos")
+    if 0 not in sigmas or len(set(sigmas)) != len(sigmas):
+        raise ValueError("robustness.sigmas deve incluir 0 e não pode repetir valores")
+    robustness["sigmas"] = [float(s) for s in sigmas]
+    seed = robustness["noise_seed"]
+    if type(seed) is not int or not 0 <= seed <= np.iinfo(np.int64).max:
+        raise ValueError("robustness.noise_seed deve ser um inteiro entre 0 e 2**63-1")
+    if robustness["enabled"] and cfg["input_space"] != "embeddings":
+        raise ValueError("robustness.enabled requer input_space=embeddings para avaliar com DINOv2")
+    dp = cfg.get("generator", {}).get("dp")
+    if dp is not None:
+        if not isinstance(dp, dict) or not isinstance(dp.get("enabled", False), bool):
+            raise ValueError("generator.dp deve ser um objeto com enabled booleano")
+        dp.setdefault("enabled", False)
+        for key, default in (("epsilon", 8.0), ("delta", 1e-5), ("max_grad_norm", 1.0)):
+            value = dp.setdefault(key, default)
+            if (isinstance(value, bool) or not isinstance(value, (int, float))
+                    or not math.isfinite(value) or value <= 0):
+                raise ValueError(f"generator.dp.{key} deve ser um número finito positivo")
+        if dp["delta"] >= 1:
+            raise ValueError("generator.dp.delta deve ser menor que 1")
     for key in ("data", "output"):
         cfg[key] = str((path.parent / cfg[key]).resolve())
     if cfg["min_client_size"] < 2:
@@ -87,6 +120,7 @@ def experiment_dir(cfg):
         signature["backbone"] = cfg["generator"]["backbone"]
         code_files.extend(["extrator.py", "federado_embeddings.py"])
     if signature["use_synthetic"]:
+        signature["generator_dp"] = cfg["generator"].get("dp", {"enabled": False})
         if signature["input_space"] == "embeddings":
             keys = ("backbone", "embedding_batch", "validation_fraction", "cvae_epochs", "latent",
                     "hidden", "cvae_batch", "cvae_lr", "beta")

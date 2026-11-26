@@ -1,9 +1,155 @@
-# CVAE + difusão local e classificador federado (sem DP)
+# FedAvg com imagens ou embeddings reais/sintéticos (DP opcional no CVAE)
 
-O fluxo usa `cvae.py` e `difusao.py` originais, sem modificar seu treinamento. `client.py` implementa `NumPyClient`/`ClientApp`;
+O modo sintético usa CVAE com DP opcional e a difusão original. `client.py` implementa `NumPyClient`/`ClientApp`;
 `server.py` implementa `ServerApp` com FedAvg, inspirado em `dp-robustness-evaluation`.
-Somente a CNN classificadora é agregada. CVAE e difusão são independentes em cada cliente.
+Somente o classificador (CNN ou MLP) é agregado. CVAE e difusão são independentes em cada cliente.
 A simulação representa clientes na mesma máquina; não é uma implantação em máquinas remotas.
+
+## Experimento atual: embeddings CVAE + MLP
+
+O modo CVAE + MLP usa `input_space: "embeddings"` e `use_synthetic: true`.
+Com `use_synthetic: false`, a mesma MLP treina em embeddings reais. O arquivo de
+configuração define o modo da execução; os exemplos abaixo usam 5 clientes,
+20 rodadas e saída em `/output`.
+
+```text
+Treino local: imagens train -> DINOv2 congelado -> CVAE local -> embeddings sintéticos -> MLP
+Avaliação:    imagens reais val/test -> mesmo DINOv2 congelado -> MLP global
+```
+
+O CVAE mantém sua arquitetura e perda: padronização ajustada somente no treino
+interno e seleção da melhor época na validação interna. `CVAE.gerar()` amostra o
+latente e devolve vetores de 384 dimensões na escala original do DINOv2 ViT-S/14.
+É gerado um embedding por rótulo da partição local completa, preservando as contagens
+por classe. Classes ausentes não são inventadas. Não há mistura com embeddings reais
+no treino da MLP sintética. CVAE e backbone não participam do FedAvg.
+
+A MLP usa `LayerNorm(384)`, seguida de três blocos
+`Linear -> LayerNorm -> GELU -> Dropout(0.2)`, com larguras 512, 256 e 128,
+e uma camada linear de saída com um logit por classe. A perda é entropia cruzada;
+o otimizador local é AdamW com LR `classifier_lr` e `weight_decay: 0.0001`.
+LayerNorm opera por exemplo; não há estatísticas BatchNorm por cliente.
+O carregador preserva vetores float32, sem normalização de pixels nem z-score local adicional.
+
+A difusão e `gerar.py` não são importados ou executados nesse caminho. Parâmetros
+como `warmup`, `diffusion_epochs`, `steps` e `guidance` são ignorados, inclusive na
+assinatura do cache. O DINOv2 continua necessário para treinar o CVAE e avaliar a MLP.
+
+| `input_space` | `use_synthetic` | Dados de treino | Classificador |
+| --- | --- | --- | --- |
+| `images` | `false` | Imagens reais | CNN original com Adam |
+| `images` | `true` | Imagens CVAE + difusão | CNN original com Adam |
+| `embeddings` | `false` | Embeddings reais do DINOv2 | MLP com AdamW |
+| `embeddings` | `true` | Embeddings sintéticos do CVAE | MLP com AdamW |
+
+Para comparar a MLP em embeddings reais e sintéticos, altere apenas `use_synthetic`
+e mantenha particionamento, seed, arquitetura e hiperparâmetros iguais.
+Configurações antigas sem `input_space` usam `images`; sem `use_synthetic`, usam `true`.
+
+Embeddings reais de avaliação são extraídos uma vez por cache, incluindo quando
+Flower recria um cliente. O split `val` é avaliado a cada rodada, com rodada zero
+centralizada; `test` só é aberto após treino e validações locais finais bem-sucedidos.
+Nenhum parâmetro de normalização ou gerador é ajustado em `val` ou `test`.
+
+```text
+/output/<assinatura>/
+  client_000/
+    synthetic_embeddings.npz   # embeddings float32 (N, D), labels int64 (N,)
+    real_val_limit_0.npz       # embeddings reais da validação local
+  client_001/...
+  server/
+    real_val_limit_0.npz
+    real_test_limit_0.npz      # criado somente ao final
+  runs/<execucao>/
+    config.json
+    history.json          # histórico completo por rodada
+    metric.json           # avaliação final limpa e com ruído, se habilitado
+    classifier.pt
+```
+
+Com `use_synthetic: false`, os clientes mantêm `real_train_limit_0.npz` em vez de
+`synthetic_embeddings.npz`. Os nomes incluem o limite de subamostragem para evitar
+reutilizar uma validação de tamanho diferente. A assinatura separa fonte, backbone,
+particionamento, representação e modo real/sintético. Alterar a arquitetura/LR da
+MLP reutiliza os embeddings. O checkpoint registra `model_spec` (tipo, dimensão de
+entrada, camadas, dropout, backbone e classes), além da configuração e pesos.
+
+## Robustez gaussiana somente no teste final
+
+O bloco opcional abaixo está habilitado explicitamente em `config_federado.json`:
+
+```json
+"robustness": {
+  "enabled": true,
+  "sigmas": [0.0, 0.08, 0.16, 0.28],
+  "noise_seed": 42
+}
+```
+
+Se o bloco estiver ausente ou `enabled` for `false`, o comportamento anterior é
+mantido: validação limpa durante as rodadas e apenas teste limpo no final.
+Essa avaliação requer `input_space: "embeddings"` e funciona com embeddings de
+treino reais ou sintéticos; ela não modifica a escolha de `use_synthetic`.
+
+Somente após a agregação FedAvg da última rodada (`rounds`, atualmente 20),
+a validação centralizada e as validações locais finais bem-sucedidas, o servidor
+usa os pesos globais finais para avaliar o teste limpo e as três corrupções.
+Os mesmos pesos são usados nas quatro condições, em modo de avaliação, sem
+treinamento adicional. O resultado limpo já calculado é reutilizado para sigma 0.
+Não há avaliações com ruído nas rodadas anteriores nem em `val`.
+
+O ruído atua sobre os pixels das imagens reais de `test`, não sobre seus embeddings:
+
+```text
+uint8 -> float32 [0,1] -> canais RGB -> N(0, sigma²) independente por pixel/canal
+      -> clipping [0,1] -> resize bilinear 224x224 -> normalização ImageNet -> DINOv2
+```
+
+Para imagens de um canal, a repetição para RGB ocorre antes do ruído, para que
+os canais recebam ruídos independentes. O caminho sigma 0 conserva o
+pré-processamento original. Um gerador NumPy local usa `noise_seed`, preserva
+as sementes globais do treino e produz o mesmo ruído independentemente do lote
+de extração. Usar a mesma seed nas intensidades mantém o padrão gaussiano para
+comparar seu efeito em escalas diferentes. Os quatro testes usam os mesmos
+exemplos e rótulos, respeitando `limit_eval`.
+
+Caches corrompidos têm nomes próprios contendo `gaussian_pre_resize_v3`, sigma exato e seed,
+além do split/limite. Eles também armazenam sigma e seed no NPZ, que são conferidos
+na leitura. O cache limpo `real_test_limit_<limite>.npz` nunca é usado como cache
+de uma condição com sigma positivo. Mudar opções de robustez não altera a
+assinatura dos dados de treino; muda somente a condição do cache corrompido.
+O identificador `gaussian_pre_resize_v3` também impede reutilizar caches da ordem
+anterior, que adicionava ruído após o redimensionamento.
+
+`metric.json` contém um objeto com os campos `test_loss`, `test_accuracy`,
+`test_balanced_accuracy` e `test_f1_macro` do teste limpo. Acrescenta
+`robustness.noise`, `robustness.noise_seed` e `robustness.conditions`, uma lista de
+quatro entradas com:
+
+- `sigma`, `loss`, `accuracy`, `balanced_accuracy`, `f1_macro`;
+- `accuracy_drop`, `balanced_accuracy_drop`, `f1_macro_drop`: valor limpo menos
+  valor da condição, em escala absoluta (multiplique por 100 para pontos percentuais);
+- `loss_increase`: loss da condição menos loss limpa.
+
+Na condição limpa todas as diferenças são zero. Diferenças negativas indicam
+melhora naquela condição; elas não são truncadas. O status `completed`, o
+checkpoint final e `metric.json` são gravados após concluir também a robustez habilitada.
+O último registro de `history.json` preserva esses mesmos resultados junto ao histórico da rodada final.
+
+## FedAvg somente com dados reais
+
+Para usar imagens reais, configure `"input_space": "images"` e `"use_synthetic": false`.
+Para rodar somente com dados reais, execute `python3 federado.py`
+nessa pasta: cada cliente treina a CNN diretamente em sua partição real do split `train`,
+sem carregar o DINOv2, extrair embeddings, treinar CVAE/difusão ou criar `synthetic.npz`.
+O particionamento, FedAvg, hiperparâmetros da CNN e avaliações reais em `val`/`test`
+seguem o mesmo fluxo. A ponderação usa o número de imagens reais de cada cliente.
+
+Para voltar ao fluxo sintético descrito abaixo, altere para `"use_synthetic": true`.
+Configurações antigas sem esse campo mantêm o comportamento sintético.
+Os modos usam diretórios de assinatura distintos; no modo de imagens reais, parâmetros de `generator`
+são ignorados e podem ser omitidos. O modo real salva apenas os artefatos da execução em
+`<output>/<assinatura>/runs/<execucao>/`: `config.json`, `history.json`, `metric.json` e `classifier.pt`.
 
 ## Execução
 
@@ -16,17 +162,24 @@ python3 federado.py
 
 No Flautim, envie o pacote atualizado `cvae-diff-federado.zip`, com os arquivos
 diretamente na raiz do ZIP. Ele usa a configuração de `experiment ` (nome com espaço
-no final), que grava os resultados em `/output`. A configuração da raiz do projeto
-mantém a saída local em `artifacts/federado`. Submeta um novo job com os arquivos
+no final), que grava os resultados em `/output`. Os arquivos correspondentes da
+pasta principal `dados-sinteticos-cvae-diff` estão sincronizados com esse fluxo e configuração.
+Submeta um novo job com os arquivos
 atualizados; mudanças locais não alteram o código de um job já iniciado.
 
-Cada execução inicia o Flower. Na primeira chamada de treino de cada cliente selecionado,
+No modo de imagens sintéticas, cada execução inicia o Flower. Na primeira chamada de treino de cada cliente selecionado,
 o próprio cliente obtém sua partição e treina CVAE + difusão para criar seu cache, se ele
 ainda não existir. Nas chamadas seguintes, inclusive quando o Flower recria o cliente,
 o cache em disco é reutilizado. Clientes não selecionados ainda não geram imagens.
-Não há DP em nenhum dos dois estágios.
+`generator.dp.enabled` é `false` por padrão: o CVAE mantém seu treino Adam original.
+Com `true`, Opacus 1.5.4 aplica clipping e ruído aos gradientes do encoder e decoder
+completos, mantendo Adam com LR 0.001 e usando
+`epsilon`, `delta`, `max_grad_norm`, as épocas e o lote já configurados. A amostragem
+Poisson pode produzir lotes de tamanho variável, inclusive vazios. A difusão não recebe DP.
+Normalização, validação, seleção do checkpoint e contagens dos rótulos continuam
+sem mecanismos de privatização; esta opção protege somente as atualizações por gradiente.
 
-Os dados reais são lidos diretamente do NPZ com `np.load`, sem conversão nem cache auxiliar.
+As imagens reais são lidas diretamente do NPZ com `np.load`; o modo de embeddings cria os caches descritos acima.
 Essa implementação carrega o split inteiro na RAM antes de aplicar `limit_train`,
 `limit_eval` ou selecionar as imagens do cliente. Clientes simultâneos podem consumir
 bastante memória, principalmente em 224x224.
@@ -45,18 +198,24 @@ Caminhos relativos são resolvidos a partir desse arquivo.
 | `min_client_size` | Mínimo de exemplos locais; erro se inviável |
 | `seed` | Reproduz particionamento e sementes de treino/geração |
 | `limit_train`, `limit_eval` | Subamostragem global para testes; zero usa tudo |
+| `input_space` | `images`: CNN; `embeddings`: MLP sobre vetores DINOv2. Padrão: `images` |
+| `use_synthetic` | `false`: dados reais; `true`: dados sintéticos na representação escolhida. Padrão: `true` |
 | `rounds`, `fraction_fit`, `local_epochs` | Rodadas, participação e épocas da CNN |
-| `batch_size`, `classifier_lr`, `classifier_width` | Hiperparâmetros da CNN |
+| `batch_size`, `classifier_lr` | Lote e LR do classificador (CNN ou MLP) |
+| `classifier_width` | Largura da CNN, usada somente com imagens |
+| `mlp.hidden_dims`, `mlp.dropout`, `mlp.weight_decay` | Camadas ocultas, dropout e regularização AdamW no modo de embeddings |
+| `robustness.enabled`, `robustness.sigmas`, `robustness.noise_seed` | Avaliação gaussiana opcional exclusivamente no teste final; desativada quando omitida |
 | `device` | `auto` escolhe CUDA se disponível, senão CPU; aceita dispositivo explícito |
 | `client_cpus`, `client_gpus` | Recursos Ray por cliente durante o Flower |
 | `max_parallel_clients` | Máximo de clientes simultâneos; padrão 1 para reduzir o uso de RAM |
 | `generator` | Backbone, CVAE, U-Net, treino, validação e amostragem |
+| `generator.dp` | DP opcional do CVAE: `enabled: false`, `epsilon: 8.0`, `delta: 1e-5`, `max_grad_norm: 1.0` |
 
 Para GPU, use `device: "cuda"` e `client_gpus: 1.0`. O Ray controla os recursos tanto da preparação local dos geradores quanto do treino da CNN.
 O limite de paralelismo restringe as CPUs lógicas expostas ao Ray; cada cliente reserva
-pelo menos uma CPU lógica. Com a configuração
-padrão, os dez clientes executam em sequência, mas todos continuam participando de cada
-rodada. Isso evita multiplicar na RAM o carregamento do dataset, do backbone e da U-Net.
+pelo menos uma CPU lógica. Com a configuração padrão, os cinco clientes executam em
+sequência, mas todos continuam participando de cada rodada. Isso evita multiplicar
+na RAM o carregamento do dataset, do backbone e da U-Net.
 O limite não garante que um cliente isolado caiba na memória; nesse caso, reduza os
 lotes do gerador ou aumente a RAM disponível. Aumente o paralelismo somente após medir
 o pico de memória de um cliente.
@@ -68,7 +227,7 @@ e não houver GPU disponível, a execução termina antes de carregar os dados.
 A primeira participação de cada cliente demora mais por incluir a geração. DINOv2 pode
 baixar pesos na primeira execução. O teste completo exige dados e treinamento dos geradores.
 
-Antes de iniciar o Flower, `federado.py` carrega o backbone em CPU para preparar o cache
+No modo sintético ou de embeddings, antes de iniciar o Flower, `federado.py` carrega o backbone em CPU para preparar o cache
 automático do PyTorch. Isso reproduz a ordem da referência, cujo servidor carrega DINOv2
 na avaliação inicial, antes do treino dos clientes, e evita downloads simultâneos dos
 mesmos pesos. ViT-S/14 usa a mesma chamada ao `torch.hub` e a mesma segunda tentativa
@@ -97,7 +256,7 @@ A validação requer pelo menos um exemplo por cliente e usa mínimo local de um
 separação adicional nesse split. Seed e configuração fixas reproduzem a mesma partição
 em todas as rodadas. A divisão de `val` não garante proporções idênticas às do treino local.
 
-Cada gerador separa `generator.validation_fraction` dos dados locais por classe para selecionar
+No modo de imagens sintéticas, cada gerador separa `generator.validation_fraction` dos dados locais por classe para selecionar
 o CVAE e acompanhar a difusão. Pelo menos um exemplo de cada classe fica no treino. Classes
 com um único exemplo ficam integralmente no treino. O fluxo pressupõe dados locais
 suficientes para formar uma validação não vazia. O CVAE seleciona a menor perda de
@@ -108,7 +267,7 @@ O treinamento segue os módulos originais: o CVAE usa amostragem aleatória na v
 a difusão descarta o último lote incompleto quando já há lotes completos. O embaralhamento
 dos rótulos na geração muda somente a ordem das classes.
 
-FedAvg pondera pelo número de sintéticos, igual ao tamanho real da partição. A CNN usa
+FedAvg pondera pelo número de exemplos usados no treino local. A CNN de imagens usa
 normalização em [-1, 1]. O servidor avalia no split oficial `val` a cada rodada (incluindo
 rodada zero) e em `test` somente no fim; esses splits nunca treinam os geradores ou a CNN.
 A avaliação centralizada e a avaliação local dos clientes calculam:
@@ -127,7 +286,7 @@ partição real de `val`, inclusive clientes que não participaram do treino naq
 avaliação é independente do holdout interno do gerador. A rodada zero tem apenas avaliação
 centralizada. As métricas locais ficam separadas por cliente, sem média de F1 ou de acurácia
 balanceada entre clientes. Somente a perda local tem uma média ponderada retornada ao Flower.
-`metrics.json` inclui `train_loss` ponderada, número de clientes e falhas por rodada,
+`history.json` inclui `train_loss` ponderada, número de clientes e falhas por rodada,
 além de `val_loss`, `val_accuracy`, `val_balanced_accuracy`, `val_f1_macro` e, ao final,
 `test_loss`, `test_accuracy`, `test_balanced_accuracy`, `test_f1_macro`.
 O campo `client_validation` de cada rodada contém entradas `client_000`, `client_001`, etc.,
@@ -135,33 +294,36 @@ cada uma com `num_examples`, `loss`, `accuracy`, `balanced_accuracy` e `f1_macro
 Os estados são `initial`, `trained`, `completed` ou `failed`. Uma falha de treino ou avaliação
 de cliente, ou rodada sem resultados, interrompe o experimento e registra `failed`.
 O teste centralizado e o checkpoint final só são produzidos após as avaliações locais
-da última rodada terminarem com sucesso. Tudo fica no mesmo `metrics.json`.
+da última rodada terminarem com sucesso. O histórico completo fica em `history.json`.
+`metric.json` contém somente `test_loss`, `test_accuracy`, `test_balanced_accuracy` e
+`test_f1_macro` do modelo final, além de `robustness` quando habilitado. Não contém
+rodadas, perdas de treino ou validações locais/centralizadas. Esse arquivo só é criado
+ao concluir a avaliação final; execuções interrompidas mantêm apenas o histórico disponível.
 
-## Artefatos e cache
+## Artefatos e cache de imagens sintéticas
 
 ```text
-artifacts/federado/<assinatura>/
+/output/<assinatura>/
   client_000/
     synthetic.npz          # images uint8 NHW/NHWC, labels int64 N
-    amostras.png           # uma imagem do cache por classe presente, com ID e nome
   client_001/...
   runs/<execucao>/
     config.json
-    metrics.json
+    history.json          # histórico completo por rodada
+    metric.json           # avaliação final limpa e com ruído, se habilitado
     classifier.pt
 ```
 
-A assinatura inclui SHA-256 do NPZ, parâmetros do gerador/particionamento e código do pipeline.
+A assinatura inclui SHA-256 do NPZ, modo de treino, parâmetros de particionamento e código do pipeline.
+No modo sintético, inclui também os parâmetros e código do gerador.
+O cache diferencia DP ativada/desativada e os parâmetros de privacidade.
 Mudanças nesses itens criam outro cache. Alterar rodadas ou LR da CNN reutiliza as mesmas imagens.
-Cada cliente mantém `synthetic.npz` e uma prévia `amostras.png`. A prévia reúne a primeira
-imagem sintética de cada classe presente na partição, identificada por ID e nome. Ela é
-criada após preparar as imagens, ou a partir de um cache existente, sem nova geração.
-Embeddings, CVAE, difusão e seus históricos
+Cada cliente mantém apenas `synthetic.npz`. Embeddings, CVAE, difusão e seus históricos
 ficam em memória durante a preparação, sem arquivos auxiliares nem checkpoints locais.
 Se a execução cair antes de concluir o cache, o cliente extrai os embeddings e treina
 os geradores novamente. Se o cache estiver completo, as rodadas seguintes o reutilizam.
 
-Cada execução federada salva somente `config.json`, `metrics.json` e `classifier.pt`.
+Cada execução federada salva somente `config.json`, `history.json`, `metric.json` e `classifier.pt`.
 `artefatos.py` protege essas gravações e o cache sintético contra escritas parciais;
 os temporários são removidos ao terminar. Não execute duas simulações simultâneas
 sobre a mesma assinatura. O treinamento centralizado mantém seus arquivos originais.
@@ -174,11 +336,12 @@ As interfaces Flower seguem a [documentação da versão 1.18](https://flower.ai
 python3 -m unittest discover -s tests -v
 ```
 
-Os testes usam imagens artificiais e embeddings pequenos, sem download de DINOv2: treinam
-CVAE/difusão, verificam contagens, cache, partições e treino/avaliação
-Flower. Há regressões para leitura de NPZ com imagens 224x224, subamostragem, gravações interrompidas no fluxo federado, falhas nas rodadas e métricas
-persistidas. A simulação Ray foi também exercitada com dois clientes e uma rodada sobre caches
-artificiais. Isso valida integração; qualidade de imagens exige um experimento MedMNIST real.
+Os testes desta pasta usam dados artificiais e substituem somente o extrator DINOv2,
+sem baixar pesos. Exercitam treino real de CVAE/MLP em CPU, contagens por classe,
+reutilização e validação dos caches, os quatro modos de treino e duas rodadas do
+servidor FedAvg com avaliações locais/centralizadas e checkpoint recarregável.
+O transporte Ray não faz parte desse teste. Qualidade exige executar o experimento
+MedMNIST no Flautim; os testes verificam o funcionamento do pipeline.
 
 O particionamento permanece em `federado_dados.py`, chamado por `client.py` através de
 `load_client_partition()`, que solicita diretamente `partitioner.load_partition(cid)`.

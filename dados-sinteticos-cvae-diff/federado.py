@@ -1,4 +1,4 @@
-"""Execute Flower; cada cliente prepara seu próprio gerador e cache."""
+"""Execute FedAvg com dados reais ou sintéticos locais, conforme a configuração."""
 from datetime import datetime, timezone
 from math import ceil
 from pathlib import Path
@@ -9,7 +9,6 @@ from federado_dados import load_config, experiment_dir
 from federado_gerador import device_for
 
 import dados
-import extrator
 from client import make_client_app
 from server import make_server_app
 from flwr.simulation import run_simulation
@@ -27,6 +26,8 @@ def main():
     client_cpus = max(1, cfg["client_cpus"])
     device = device_for(cfg)
     print(f"Configuração: {config_path}", flush=True)
+    print(f"Dados de treino: {'sintéticos' if cfg['use_synthetic'] else 'reais (sem geração)'}", flush=True)
+    print(f"Entrada do classificador: {cfg['input_space']}", flush=True)
     print(f"Dispositivo: {device}; GPUs Ray por cliente: {cfg['client_gpus']}", flush=True)
     print(f"Simulação: até {parallel} cliente(s) simultâneo(s).", flush=True)
     print(f"Diretório de saída: {cfg['output']}", flush=True)
@@ -38,30 +39,35 @@ def main():
         print(f"GPU disponível no processo principal: {torch.cuda.get_device_name(device)}", flush=True)
     root = experiment_dir(cfg)
 
-    # Metadados definem a CNN antes de os clientes gerarem imagens.
+    # Metadados definem a saída do classificador antes da preparação dos clientes.
     metadata = dados.metadados(cfg["dataset"], cfg["data"])
     classes = int(metadata["n_classes"])
     channels = int(metadata["n_channels"])
+    if cfg["input_space"] == "embeddings":
+        from federado_modelo import classifier_spec
+        spec = classifier_spec(cfg, channels, classes)
+        print(f"MLP: {[spec['input_dim'], *spec['hidden_dims'], classes]}, "
+              f"dropout {spec['dropout']}; backbone congelado {spec['backbone']}", flush=True)
     #cria diretório para essa execução 
     run_dir = root / "runs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
     run_dir.mkdir(parents=True)
     atomic_json(run_dir / "config.json", cfg)
 
-    # Na referência, o servidor carrega o DINOv2 na avaliação da rodada zero,
-    # antes do fit dos clientes. Aqui a CNN avalia pixels, então preparamos
-    # explicitamente o mesmo cache para evitar downloads paralelos nos workers.
-    print(f"Preparando backbone {cfg['generator']['backbone']} no cache do PyTorch...", flush=True)
-    backbone = extrator.construir(cfg["generator"]["backbone"], cfg["data"], "cpu")
-    del backbone
+    if cfg["use_synthetic"] or cfg["input_space"] == "embeddings":
+        import extrator
 
-    # Roda a simulação federada após concluir o carregamento do backbone.
-    # Limita o pool de atores, pois cada gerador mantém dados e modelos na RAM.
+        # Prepara o cache do backbone para evitar downloads paralelos nos workers.
+        print(f"Preparando backbone {cfg['generator']['backbone']} no cache do PyTorch...", flush=True)
+        backbone = extrator.construir(cfg["generator"]["backbone"], cfg["data"], "cpu")
+        del backbone
+
+    # Limita o pool de atores para controlar o uso de RAM pelos clientes.
     run_simulation(server_app=make_server_app(cfg, root, channels, classes, run_dir),
         client_app=make_client_app(cfg, root, channels, classes), num_supernodes=cfg["num_clients"],
         backend_config={"init_args": {"num_cpus": ceil(parallel * client_cpus)},
                         "client_resources": {"num_cpus": client_cpus, "num_gpus": cfg["client_gpus"]}})
     if not (run_dir / "classifier.pt").exists():
-        raise RuntimeError(f"Simulação sem checkpoint final válido. Consulte {run_dir / 'metrics.json'}")
+        raise RuntimeError(f"Simulação sem checkpoint final válido. Consulte {run_dir / 'history.json'}")
     print(f"Resultados: {run_dir}")
 
 

@@ -10,7 +10,7 @@ from flwr.server.strategy import FedAvg
 from artefatos import atomic_json, atomic_write
 from federado_dados import load_real_split
 from federado_gerador import device_for
-from federado_modelo import evaluate, get_weights, loader, model, set_weights
+from federado_modelo import build_model, classifier_spec, evaluate, get_weights, loader, set_weights
 
 
 class StrictFedAvg(FedAvg):
@@ -57,19 +57,33 @@ def make_server_app(cfg, root, channels, classes, run_dir):
         device = device_for(cfg)
         torch.manual_seed(cfg["seed"])
         random.seed(cfg["seed"])
-        net = model(channels, classes, cfg["classifier_width"]).to(device)
-        validation = loader(*load_real_split(cfg, "val", cfg["limit_eval"]), cfg["batch_size"])
+        net = build_model(cfg, channels, classes).to(device)
+        input_space = cfg.get("input_space", "images")
+
+        def real_loader(split):
+            if input_space == "embeddings":
+                from federado_embeddings import real_embeddings
+                inputs, labels = real_embeddings(cfg, root, split)
+            else:
+                inputs, labels = load_real_split(cfg, split, cfg["limit_eval"])
+            return loader(inputs, labels, cfg["batch_size"], input_space=input_space)
+
+        validation = real_loader("val")
         # O teste é aberto após treino, validação centralizada e validações locais finais.
         history = {}
+        final_parameters = None
 
         def record_round(server_round, values):
             history.setdefault(server_round, {"round": server_round}).update(values)
-            atomic_json(Path(run_dir) / "metrics.json", [history[r] for r in sorted(history)])
+            atomic_json(Path(run_dir) / "history.json", [history[r] for r in sorted(history)])
 
         def evaluate_fn(server_round, parameters, config):
+            nonlocal final_parameters
             if server_round > 0 and history.get(server_round, {}).get("status") != "trained":
                 raise RuntimeError(f"Rodada {server_round} não teve agregação bem-sucedida.")
             set_weights(net, parameters)
+            if server_round == cfg["rounds"]:
+                final_parameters = [array.copy() for array in parameters]
             loss, metrics = evaluate(net, validation, device)
             record = {"val_loss": loss, **{f"val_{name}": value for name, value in metrics.items()}}
             if server_round == 0:
@@ -80,14 +94,23 @@ def make_server_app(cfg, root, channels, classes, run_dir):
         def on_evaluate_success(server_round):
             if server_round != cfg["rounds"]:
                 return
-            test = loader(*load_real_split(cfg, "test", cfg["limit_eval"]), cfg["batch_size"])
+            if final_parameters is None:
+                raise RuntimeError("Pesos globais finais ainda não foram avaliados após a agregação")
+            set_weights(net, final_parameters)
+            test = real_loader("test")
             test_loss, test_metrics = evaluate(net, test, device)
+            final_metrics = {"test_loss": test_loss,
+                             **{f"test_{name}": value for name, value in test_metrics.items()}}
+            if cfg.get("robustness", {}).get("enabled", False):
+                from federado_robustez import evaluate_robustness
+                final_metrics["robustness"] = evaluate_robustness(net, cfg, root, test_loss, test_metrics)
             checkpoint = {"state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()},
                           "channels": channels, "classes": classes,
-                          "width": cfg["classifier_width"], "config": cfg}
+                          "width": cfg["classifier_width"], "config": cfg,
+                          "model_spec": classifier_spec(cfg, channels, classes)}
             atomic_write(Path(run_dir) / "classifier.pt", lambda fh: torch.save(checkpoint, fh))
-            record_round(server_round, {"test_loss": test_loss, "status": "completed",
-                                       **{f"test_{name}": value for name, value in test_metrics.items()}})
+            atomic_json(Path(run_dir) / "metric.json", final_metrics)
+            record_round(server_round, {"status": "completed", **final_metrics})
 
         strategy = StrictFedAvg(record_round=record_round, on_evaluate_success=on_evaluate_success,
             initial_parameters=ndarrays_to_parameters(get_weights(net)),

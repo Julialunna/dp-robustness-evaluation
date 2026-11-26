@@ -21,7 +21,8 @@ class FederatedTests(unittest.TestCase):
         torch.set_num_threads(1)
         cfg = load_config(Path(__file__).resolve().parents[1] / "config_federado.json")
         cfg.update(device="cpu", num_clients=2, partition="iid", classifier_width=4,
-                   batch_size=4, local_epochs=1)
+                   batch_size=4, local_epochs=1, input_space="images", use_synthetic=True,
+                   robustness={"enabled": False})
         images = np.zeros((12, 8, 8, 3), dtype=np.uint8)
         labels = np.array([0, 1, 2] * 4)
         partitioner = make_partitioner(labels, 2, "iid", cfg["alpha"], cfg["seed"])
@@ -66,7 +67,9 @@ class FederatedTests(unittest.TestCase):
         torch.set_num_threads(1)
         cfg = load_config(Path(__file__).resolve().parents[1] / "config_federado.json")
         cfg.update(device="cpu", size=8, num_clients=2, rounds=1, batch_size=4, classifier_width=4,
-                   local_epochs=1, limit_eval=0)
+                   local_epochs=1, limit_eval=0, input_space="images", use_synthetic=True,
+                   robustness={"enabled": False})
+        cfg["generator"]["dp"]["enabled"] = False
         cfg["generator"].update(cvae_epochs=1, diffusion_epochs=1, latent=2, hidden=8,
             width=8, mult=[1, 2], blocks=1, batch=4, warmup=1, steps=2, guidance=1.0, generation_batch=4)
         rng = np.random.default_rng(12)
@@ -87,8 +90,7 @@ class FederatedTests(unittest.TestCase):
                 self.assertEqual({path.name for path in folder.iterdir()}, {"synthetic.npz"})
                 with patch("client.prepare_client", side_effect=AssertionError("cache não utilizado")):
                     FlowerClient(cfg, root, cid, 3, 9).prepare_data()
-                self.assertEqual({path.name for path in folder.iterdir()}, {"synthetic.npz", "amostras.png"})
-                self.assertTrue((folder / "amostras.png").read_bytes().startswith(b"\x89PNG\r\n\x1a\n"))
+                self.assertEqual({path.name for path in folder.iterdir()}, {"synthetic.npz"})
             weights = get_weights(model(3, 9, 4))
             fit_results = []
             for cid in range(2):
@@ -117,10 +119,14 @@ class FederatedTests(unittest.TestCase):
                             loss=loss, num_examples=n, metrics=metrics)))
                 strategy.aggregate_evaluate(1, evaluation_results, [])
             self.assertTrue((root / "classifier.pt").exists())
-            records = json.loads((root / "metrics.json").read_text())
+            records = json.loads((root / "history.json").read_text())
             self.assertNotIn("test_accuracy", records[0])
             self.assertIn("test_accuracy", records[1])
             self.assertIn("train_loss", records[1])
+            summary = json.loads((root / "metric.json").read_text())
+            self.assertEqual(set(summary), {"test_loss", "test_accuracy",
+                                            "test_balanced_accuracy", "test_f1_macro"})
+            self.assertEqual(summary, {name: records[1][name] for name in summary})
             self.assertEqual(set(records[1]["client_validation"]), {"client_000", "client_001"})
 
 

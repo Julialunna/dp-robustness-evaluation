@@ -28,7 +28,8 @@ class RegressionTests(unittest.TestCase):
         self.cfg = load_config(Path(__file__).resolve().parents[1] / "config_federado.json")
         self.cfg.update(data=str(self.folder), output=str(self.folder / "output"), auto_download=False,
                         device="cpu", size=8, num_clients=2, partition="iid", rounds=1,
-                        classifier_width=4, batch_size=4)
+                        classifier_width=4, batch_size=4, input_space="images",
+                        robustness={"enabled": False})
         rng = np.random.default_rng(31)
         self.images = rng.integers(0, 256, (20, 8, 8, 3), dtype=np.uint8)
         self.labels = np.array([0, 1] * 10)
@@ -91,7 +92,7 @@ class RegressionTests(unittest.TestCase):
         self.assertEqual(checkpoint.read_bytes(), original)
         torch.load(checkpoint, map_location="cpu", weights_only=False)
 
-        metrics = self.folder / "metrics.json"
+        metrics = self.folder / "history.json"
         atomic_json(metrics, [{"round": 0}])
         with patch("artefatos.os.replace", side_effect=OSError("interrupção simulada")):
             with self.assertRaises(OSError):
@@ -122,9 +123,10 @@ class RegressionTests(unittest.TestCase):
         with patch.object(server, "fit_round", side_effect=round_fit):
             with self.assertRaisesRegex(RuntimeError, "Rodada 1 rejeitada"):
                 server.fit(num_rounds=1, timeout=None)
-        records = json.loads((run / "metrics.json").read_text())
+        records = json.loads((run / "history.json").read_text())
         self.assertEqual(records[-1]["status"], "failed")
         self.assertEqual(records[-1]["fit_failures"], 1)
+        self.assertFalse((run / "metric.json").exists())
         self.assertFalse((run / "classifier.pt").exists())
         with self.assertRaisesRegex(RuntimeError, "agregação bem-sucedida"):
             strategy.evaluate(1, results[0][1].parameters)
@@ -152,12 +154,16 @@ class RegressionTests(unittest.TestCase):
         with patch.object(server, "fit_round", side_effect=round_fit), \
                 patch.object(server, "evaluate_round", side_effect=round_evaluate):
             server.fit(num_rounds=1, timeout=None)
-        records = json.loads((run / "metrics.json").read_text())
+        records = json.loads((run / "history.json").read_text())
         self.assertNotIn("test_accuracy", records[0])
         self.assertEqual(records[1]["train_loss"], 3.0)
         self.assertEqual(records[1]["fit_clients"], 2)
         self.assertEqual(records[1]["status"], "completed")
         self.assertIn("test_accuracy", records[1])
+        summary = json.loads((run / "metric.json").read_text())
+        self.assertEqual(set(summary), {"test_loss", "test_accuracy",
+                                        "test_balanced_accuracy", "test_f1_macro"})
+        self.assertEqual(summary, {name: records[1][name] for name in summary})
         self.assertTrue((run / "classifier.pt").exists())
         self.assertEqual(set(records[1]["client_validation"]), {"client_000", "client_001"})
         self.assertEqual(sum(v["num_examples"] for v in records[1]["client_validation"].values()), 20)
@@ -223,9 +229,10 @@ class RegressionTests(unittest.TestCase):
         self.assertFalse((run / "classifier.pt").exists())
         with self.assertRaisesRegex(RuntimeError, "Avaliação da rodada 1 rejeitada"):
             strategy.aggregate_evaluate(1, [], [RuntimeError("avaliação local falhou")])
-        records = json.loads((run / "metrics.json").read_text())
+        records = json.loads((run / "history.json").read_text())
         self.assertEqual(records[-1]["status"], "failed")
         self.assertEqual(records[-1]["evaluation_failures"], 1)
+        self.assertFalse((run / "metric.json").exists())
         self.assertFalse((run / "classifier.pt").exists())
 
 
