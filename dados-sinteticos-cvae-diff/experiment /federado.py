@@ -1,4 +1,5 @@
 """Execute FedAvg com dados reais ou sintéticos locais, conforme a configuração."""
+import argparse
 from datetime import datetime, timezone
 from math import ceil
 from pathlib import Path
@@ -14,8 +15,12 @@ from server import make_server_app
 from flwr.simulation import run_simulation
 from artefatos import atomic_json
 
-def main():
-    config_path = Path(__file__).resolve().with_name("config_federado.json")
+def main(argv=None):
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--config", type=Path,
+                        default=Path(__file__).resolve().with_name("config_federado.json"))
+    args = parser.parse_args(argv)
+    config_path = args.config.resolve()
     cfg = load_config(config_path)
     parallel = cfg.get("max_parallel_clients", 1)
     if isinstance(parallel, bool) or not isinstance(parallel, int) or parallel < 1:

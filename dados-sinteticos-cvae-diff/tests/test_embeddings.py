@@ -181,7 +181,7 @@ class EmbeddingTests(unittest.TestCase):
                 with patch("federado.load_config", return_value=cfg), \
                         patch("federado.run_simulation", side_effect=simulate) as simulation, \
                         patch("sys.stdout", new_callable=io.StringIO):
-                    federado.main()
+                    federado.main([])
                 simulation.assert_called_once()
                 if space == "embeddings":
                     self.backbone.assert_called_once_with(cfg["generator"]["backbone"], cfg["data"], "cpu")

@@ -160,6 +160,47 @@ python3 -m pip install -r requirements.txt
 python3 federado.py
 ```
 
+Para repetir o experimento completo em processos separados:
+
+```bash
+python3 experiment.py --runs 5
+python3 experiment.py --runs 10 --base-seed 42 --output ./output/experiments
+```
+
+O arquivo chamado pelo executor é `federado.py`, que também aceita
+`--config caminho/config.json`. `experiment.py` aceita esse mesmo argumento;
+sem ele, usa `config_federado.json` ao lado do script. O comando sem `--runs`
+faz cinco treinamentos sequenciais. Ele não modifica a configuração original.
+
+Cada chamada cria um grupo novo em `<output>/experiments/<execucao>/`, ou no
+diretório indicado por `--output`. A seed base (por padrão, `seed` da configuração)
+sorteia seeds distintas e reproduzíveis para as repetições; `summary.json` registra
+a lista completa antes do primeiro treinamento. Repetir a mesma seed base repete
+a lista, mas cria saídas novas e refaz os treinamentos e dados sintéticos.
+
+Cada `seed_<seed>/config.json` registra a configuração daquela repetição. Seu
+diretório `output/` guarda os caches exclusivos e os resultados normais do
+`federado.py`: `<assinatura>/runs/<execucao>/history.json`, `metric.json` e
+`classifier.pt`. Nenhum cache sintético de outro treinamento é reutilizado.
+Os caminhos de dados continuam relativos à configuração original; os pesos
+congelados do backbone podem continuar usando o cache global do PyTorch.
+
+O executor exige `limit_eval: 0`, preservando o teste oficial completo.
+Particionamento dos clientes, geradores e classificador variam com a seed de
+treinamento. As intensidades de ruído e `robustness.noise_seed` ficam fixas;
+se a seed de ruído for omitida, usa-se a `seed` da configuração original.
+
+O `summary.json` do grupo guarda as seeds, configurações e métricas de
+cada repetição. `statistics.clean` contém loss, acurácia, acurácia balanceada e
+F1 macro; `statistics.robustness.conditions` separa cada sigma. Cada estatística
+contém `values`, `mean`, `std` e `n`. O desvio é amostral (`ddof=1`); com apenas
+uma execução concluída, `std` é `null`.
+
+O executor para no primeiro erro e mostra o traceback normal, sem iniciar as
+próximas seeds. Ctrl+C também interrompe o grupo. O resumo é salvo antes do
+primeiro treinamento e atualizado após cada execução concluída, preservando
+as métricas já obtidas e a quantidade de treinamentos concluídos.
+
 No Flautim, envie o pacote atualizado `cvae-diff-federado.zip`, com os arquivos
 diretamente na raiz do ZIP. Ele usa a configuração de `experiment ` (nome com espaço
 no final), que grava os resultados em `/output`. Os arquivos correspondentes da
