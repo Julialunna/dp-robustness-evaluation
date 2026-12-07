@@ -1,7 +1,7 @@
 {
   
   "dataset": "pathmnist", "size": 64, "data": "dataset",
-  "output": "/output", "auto_download": true, "use_synthetic": true,
+  "output": "/output", "auto_download": true, "use_synthetic": false,
   "input_space": "embeddings",
   "seed": 42, "num_clients": 5, "partition": "dirichlet", "alpha": 1.0,
   "min_client_size": 2, "limit_train": 0, "limit_eval": 0,

@@ -167,6 +167,20 @@ python3 experiment.py --runs 5
 python3 experiment.py --runs 10 --base-seed 42 --output ./output/experiments
 ```
 
+Para usar o Google Colab, abra `colab_experiments.ipynb`, selecione GPU e execute
+as células na ordem. Envie `projeto_colab.zip` na célula de carregamento do projeto.
+O notebook instala as dependências em Python 3.11, permite editar a configuração
+e a quantidade de repetições e salva os resultados em
+`Meu Drive/experimentos_cvae/<nome_do_experimento>/`.
+
+O ZIP é uma cópia do código e do JSON no momento de sua preparação. Se mudar
+esses arquivos, gere novamente o pacote a partir da raiz do projeto antes de
+enviá-lo ao Colab:
+
+```bash
+python3 -m zipfile -c projeto_colab.zip *.py requirements.txt config_federado.json metadata
+```
+
 O arquivo chamado pelo executor é `federado.py`, que também aceita
 `--config caminho/config.json`. `experiment.py` aceita esse mesmo argumento;
 sem ele, usa `config_federado.json` ao lado do script. O comando sem `--runs`
