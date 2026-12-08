@@ -7,11 +7,15 @@ from pathlib import Path
 import sys
 import subprocess
 import tempfile
+from types import SimpleNamespace
 import unittest
 from unittest.mock import patch
 
+import numpy as np
+
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
+import dados
 import experiment
 
 
@@ -164,6 +168,80 @@ class ExperimentTests(unittest.TestCase):
             with self.assertRaisesRegex(ValueError, "limit_eval=0"):
                 self.run_group()
         child.assert_not_called()
+
+
+class HuggingFacePreparationTests(unittest.TestCase):
+    def rows(self, split):
+        return [{"image": np.full((64, 64, 3), value, dtype=np.uint8),
+                 "label": label, "split": split} for value, label in ((20, 2), (40, 8))]
+
+    def download(self, folder):
+        spec = {**dados.HF_PATHMNIST, "counts": {split: 2 for split in ("train", "val", "test")}}
+        dataset = {split: self.rows(split) for split in spec["counts"]}
+        loader = unittest.mock.Mock(return_value=dataset)
+        with patch.dict(sys.modules, {"datasets": SimpleNamespace(load_dataset=loader)}), \
+                patch.object(dados, "HF_PATHMNIST", spec):
+            target = dados.caminho_npz("pathmnist", 64, folder, str(Path(folder) / "run" / "dados"))
+        loader.assert_called_once_with(spec["repo"], revision=spec["revision"])
+        return target, dataset
+
+    def test_download_is_shared_and_preserves_splits_pixels_labels_and_source(self):
+        with tempfile.TemporaryDirectory() as folder:
+            target, dataset = self.download(folder)
+            self.assertEqual(Path(target), Path(folder) / "pathmnist_64.npz")
+            for split in dataset:
+                images, labels = dados.carregar(target, split)
+                np.testing.assert_array_equal(images[0], dataset[split][0]["image"])
+                np.testing.assert_array_equal(labels, [2, 8])
+            with np.load(target) as source:
+                self.assertEqual(source["source_repo"].item(), dados.HF_PATHMNIST["repo"])
+                self.assertEqual(source["source_revision"].item(), dados.HF_PATHMNIST["revision"])
+            self.assertEqual(len(dados.nomes_das_classes("pathmnist", folder)), 9)
+            with patch.object(dados, "_baixar_huggingface", side_effect=AssertionError("Download repetido")):
+                for seed in (10, 20):
+                    again = dados.caminho_npz("pathmnist", 64, folder, str(Path(folder) / str(seed)))
+                    self.assertEqual(again, target)
+            self.assertEqual([p.name for p in Path(folder).iterdir()], ["pathmnist_64.npz"])
+
+    def test_metadata_is_available_even_without_metadata_directory(self):
+        with patch.object(dados.os.path, "exists", return_value=False):
+            meta = dados.metadados("pathmnist", "missing")
+        self.assertEqual(meta["n_samples"], {"train": 89996, "val": 10004, "test": 7180})
+        self.assertEqual(meta["n_classes"], 9)
+        self.assertEqual(meta["labels"]["8"], "colorectal adenocarcinoma epithelium")
+
+    def test_disabled_download_and_unsupported_size_do_not_contact_hub(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with self.assertRaisesRegex(SystemExit, "desligado"):
+                dados.caminho_npz("pathmnist", 64, folder, folder, auto_download=False)
+            with self.assertRaisesRegex(SystemExit, "64x64"):
+                dados.caminho_npz("pathmnist", 28, folder, folder)
+
+    def test_existing_local_npz_for_other_datasets_is_supported(self):
+        with tempfile.TemporaryDirectory() as folder:
+            path = Path(folder) / "bloodmnist_64.npz"
+            path.touch()
+            self.assertEqual(dados.caminho_npz("bloodmnist", 64, folder, folder), str(path))
+
+    def test_rejects_wrong_count_resolution_labels_and_split(self):
+        with self.assertRaises(ValueError):
+            dados._converter_split_hf(self.rows("train"), "train", 3)
+        for field, value in (("image", np.zeros((28, 28, 3), dtype=np.uint8)),
+                             ("image", np.zeros((64, 64, 3), dtype=np.float32)),
+                             ("label", 9), ("label", 1.5), ("label", True),
+                             ("split", "test")):
+            with self.subTest(field=field, value=str(value)[:30]):
+                rows = self.rows("train")
+                rows[0][field] = value
+                with self.assertRaises(ValueError):
+                    dados._converter_split_hf(rows, "train", 2)
+
+    def test_failed_write_does_not_publish_dataset_or_leave_partial_file(self):
+        with tempfile.TemporaryDirectory() as folder:
+            with patch.object(dados.np, "savez_compressed", side_effect=OSError("Disco cheio")):
+                with self.assertRaises(OSError):
+                    self.download(folder)
+            self.assertEqual(list(Path(folder).iterdir()), [])
 
 
 class SummaryTests(unittest.TestCase):

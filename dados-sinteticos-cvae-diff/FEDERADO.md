@@ -10,7 +10,8 @@ A simulação representa clientes na mesma máquina; não é uma implantação e
 O modo CVAE + MLP usa `input_space: "embeddings"` e `use_synthetic: true`.
 Com `use_synthetic: false`, a mesma MLP treina em embeddings reais. O arquivo de
 configuração define o modo da execução; os exemplos abaixo usam 5 clientes,
-20 rodadas e saída em `/output`.
+20 rodadas e saída em `./dino_cvae_fedavg`. A configuração fornecida usa a GPU
+Apple (`device: "mps"`, `client_gpus: 0`), com um cliente por vez.
 
 ```text
 Treino local: imagens train -> DINOv2 congelado -> CVAE local -> embeddings sintéticos -> MLP
@@ -156,9 +157,32 @@ são ignorados e podem ser omitidos. O modo real salva apenas os artefatos da ex
 Use Python 3.11 em um ambiente virtual e instale `requirements.txt`.
 
 ```bash
-python3 -m pip install -r requirements.txt
-python3 federado.py
+python -m pip install -r requirements.txt
+python -u experiment.py --runs 10 --base-seed 42
 ```
+
+Com `auto_download: true`, `dados.py` prepara automaticamente o PathMNIST 64x64
+na primeira execução. Usa somente o espelho comunitário
+[`MagnusSa/medmnist`](https://huggingface.co/datasets/MagnusSa/medmnist), fixado no
+commit `b58314ec16d8dc43209b91aeaac7b80f254e33bd`. Não há script de preparação
+separado nem tentativa de download pelo Zenodo.
+
+O arquivo é salvo em `<data>/pathmnist_64.npz` (padrão: `./dataset`), compartilhado
+pelas dez repetições. O NPZ contém a origem em `source_repo` e `source_revision`,
+sem arquivo auxiliar. A publicação é atômica: uma falha não deixa um NPZ incompleto
+para ser usado no próximo treinamento. Arquivos locais existentes são reutilizados.
+Os metadados básicos de PathMNIST estão disponíveis no código, mesmo sem `metadata/`.
+
+A conversão verifica contagens de 89996/10004/7180 em treino/validação/teste,
+imagens RGB uint8 de 64x64 e rótulos inteiros de 0 a 8, preservando a ordem e os
+splits do espelho. Não redimensiona ou reparticiona as imagens. Isso não demonstra
+identidade dos pixels/rótulos com o NPZ oficial. Outros datasets/resoluções requerem
+um NPZ local; o download integrado atende PathMNIST 64x64.
+
+No Mac, `device: "mps"` seleciona a GPU Apple, com `client_gpus: 0` para não
+reservar GPUs CUDA no Ray e `max_parallel_clients: 1`. A disponibilidade do MPS
+é verificada antes do download. `device: "auto"` escolhe CUDA, MPS ou CPU nessa
+ordem. O treinamento completo com GPU MPS não faz parte dos testes locais.
 
 Para repetir o experimento completo em processos separados:
 

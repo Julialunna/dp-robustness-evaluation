@@ -34,10 +34,10 @@ ampliada para 224 e a saída é o token CLS.
 | `cvae.py` | estágio 1: o CVAE |
 | `difusao.py` | estágio 2: a U-Net, o treino e a amostragem |
 | `extrator.py` | embeddings DINOv2 |
-| `dados.py` | lê o `<flag>_64.npz` do MedMNIST; se faltar, baixa do Zenodo com md5 conferido |
+| `dados.py` | lê o `<flag>_64.npz` do MedMNIST; se faltar, prepara PathMNIST 64x64 pelo Hugging Face |
 | `run.sh` | os estágios (`check`, `smoke`, `treinar`, `gerar`, `tudo`); o Flautim chama este script |
 | `flautim.yaml`, `.flautimignore`, `requirements.txt` | os jobs do Flautim |
-| `metadata/` | nomes das classes e URLs dos 8 MedMNIST (o código roda mesmo sem o dataset montado) |
+| `metadata/` | nomes das classes dos 8 MedMNIST; os metadados básicos de PathMNIST também estão no código |
 | `modelos/` | vazia; coloque aqui modelos já treinados para só gerar (ver abaixo) |
 
 ## Como rodar no Flautim
@@ -71,8 +71,9 @@ python treinar.py --flag pathmnist --data /caminho/do/dataset --saida ../output
 python gerar.py --modelos ../output/modelos/pathmnist --saida ../output
 ```
 
-- `--data` é a pasta com `pathmnist_64.npz` etc. Se o arquivo não estiver lá, o código baixa do Zenodo para
-  `<saida>/dados/`.
+- `--data` é a pasta com `pathmnist_64.npz` etc. Se PathMNIST 64x64 não estiver lá,
+  o código baixa do Hugging Face e converte para NPZ nessa pasta. Outros datasets
+  e resoluções precisam de arquivo NPZ local.
 - O DINOv2 ViT-S/14 vem do `torch.hub`, por isso a primeira execução precisa de internet. Sem internet, use
   `--backbone dinov2_vitb14`: ele lê os pesos de `<data>/metadata/weights/` e gera embeddings de 768 números.
 
@@ -173,3 +174,7 @@ python gerar.py --cvae caminho/cvae_privado.pt --difusao caminho/difusao.pt --fl
 O fluxo sem DP com geradores locais CVAE + difusão, clientes/servidor Flower,
 particionamento IID ou Dirichlet e cache por cliente está descrito em [FEDERADO.md](FEDERADO.md).
 Os parâmetros ficam em `config_federado.json`; execute `python3 federado.py`.
+
+Para as dez repetições no Mac/Jupyter, use `python -u experiment.py --runs 10 --base-seed 42`.
+A configuração atual usa MPS, baixa PathMNIST do Hugging Face automaticamente e
+salva os resultados em `./dino_cvae_fedavg`. Instale antes `requirements.txt` no ambiente virtual.

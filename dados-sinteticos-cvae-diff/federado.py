@@ -42,6 +42,12 @@ def main(argv=None):
         if not torch.cuda.is_available():
             raise RuntimeError("CUDA solicitada, mas nenhuma GPU está disponível. Confira a GPU atribuída ao job.")
         print(f"GPU disponível no processo principal: {torch.cuda.get_device_name(device)}", flush=True)
+    elif device == "mps":
+        if not torch.backends.mps.is_available():
+            raise RuntimeError("GPU Apple/MPS solicitada, mas indisponível neste ambiente PyTorch/macOS.")
+        if cfg["client_gpus"] != 0:
+            raise ValueError("Para MPS, use client_gpus=0; o dispositivo Apple é selecionado por device=mps.")
+        print("GPU Apple via MPS disponível no processo principal.", flush=True)
     root = experiment_dir(cfg)
 
     # Metadados definem a saída do classificador antes da preparação dos clientes.
