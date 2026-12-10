@@ -210,6 +210,35 @@ class HuggingFacePreparationTests(unittest.TestCase):
         self.assertEqual(meta["n_classes"], 9)
         self.assertEqual(meta["labels"]["8"], "colorectal adenocarcinoma epithelium")
 
+    def test_cifar10_preparation_uses_stratified_split_and_existing_npz_interface(self):
+        rows = [{"img": np.full((32, 32, 3), i, dtype=np.uint8), "label": i % 10}
+                for i in range(120)]
+        expected = {"train": rows[10:100], "val": rows[:10], "test": rows[100:]}
+        splitter = unittest.mock.Mock(return_value={"train": expected["train"], "test": expected["val"]})
+        loader = unittest.mock.Mock(return_value={"train": SimpleNamespace(train_test_split=splitter),
+                                                  "test": expected["test"]})
+        spec = {**dados.HF_CIFAR10, "counts": {split: len(items) for split, items in expected.items()}}
+        with tempfile.TemporaryDirectory() as folder, \
+                patch.dict(sys.modules, {"datasets": SimpleNamespace(load_dataset=loader)}), \
+                patch.object(dados, "HF_CIFAR10", spec):
+            target = dados.caminho_npz("cifar10", 32, folder, folder)
+            self.assertEqual(Path(target).name, "cifar10_32.npz")
+            loader.assert_called_once_with(spec["repo"], revision=spec["revision"])
+            splitter.assert_called_once_with(test_size=0.1, seed=42, stratify_by_column="label")
+            for split, items in expected.items():
+                images, labels = dados.carregar(target, split)
+                np.testing.assert_array_equal(images, np.stack([row["img"] for row in items]))
+                np.testing.assert_array_equal(labels, [row["label"] for row in items])
+            with np.load(target) as source:
+                self.assertEqual(source["split_seed"].item(), 42)
+                self.assertEqual(source["source_revision"].item(), spec["revision"])
+            self.assertEqual(dados.caminho_npz("cifar10", 32, folder, folder), target)
+            self.assertEqual(loader.call_count, 1)
+        meta = dados.metadados("cifar10", "missing")
+        self.assertEqual(meta["n_samples"], {"train": 45000, "val": 5000, "test": 10000})
+        self.assertEqual(meta["n_classes"], 10)
+        self.assertEqual(meta["labels"]["9"], "truck")
+
     def test_disabled_download_and_unsupported_size_do_not_contact_hub(self):
         with tempfile.TemporaryDirectory() as folder:
             with self.assertRaisesRegex(SystemExit, "desligado"):
