@@ -1,0 +1,16 @@
+# Ambiente Python 3.11 para terminal ou Jupyter.
+torch==2.10.0
+torchvision==0.25.0
+opacus==1.5.4
+numpy>=1.24
+matplotlib>=3.7
+# Download e conversão de PathMNIST pelo Hugging Face.
+datasets
+Pillow
+# Ray 2.31 (usado pelo Flower abaixo) ainda importa pkg_resources.
+setuptools<81
+# só para BACKBONE=dinov2_vitb14 (pesos offline do dataset); o ViT-S/14 vem do torch.hub e não precisa dele
+timm==1.0.15
+# API ClientApp/ServerApp compatível com a referência federada.
+flwr[simulation]==1.18.0
+flwr-datasets==0.6.0
