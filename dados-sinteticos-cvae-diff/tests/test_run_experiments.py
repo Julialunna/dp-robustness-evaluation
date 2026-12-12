@@ -14,6 +14,7 @@ from unittest.mock import patch
 sys.path.insert(0, str(Path(__file__).resolve().parents[1]))
 
 import experiment
+import dados
 from experiment_resume import experiment_seeds, resolve_config
 import run_experiments as runner
 from artefatos import atomic_json
@@ -54,11 +55,22 @@ class ScenarioTests(unittest.TestCase):
                  "balanced_accuracy": 0.75 + rank * 0.01, "loss": 0.3}
         metric = {f"test_{name}": value for name, value in clean.items()}
         if config["robustness"]["enabled"]:
-            metric["robustness"] = {"noise": "gaussian", "noise_seed": config["robustness"]["noise_seed"],
-                "conditions": [{"sigma": sigma,
-                                **{name: value - sigma * (rank + 1) * 0.05
-                                   for name, value in clean.items()}}
-                               for sigma in config["robustness"]["sigmas"]]}
+            if config["dataset"] == "cifar10":
+                conditions = []
+                for corruption in dados.CIFAR10C_CORRUPTIONS:
+                    for severity in range(1, 6):
+                        drop = (len(conditions) + 1) * (rank + 1) / 1000
+                        conditions.append({"corruption": corruption, "severity": severity,
+                            "loss": clean["loss"] + drop,
+                            **{name: clean[name] - drop for name in runner.REPORT_METRICS},
+                            **{f"{name}_drop": drop for name in runner.REPORT_METRICS}, "loss_increase": drop})
+                metric["robustness"] = {"dataset": "cifar10c", "conditions": conditions}
+            else:
+                metric["robustness"] = {"noise": "gaussian", "noise_seed": config["robustness"]["noise_seed"],
+                    "conditions": [{"sigma": sigma,
+                                    **{name: value - sigma * (rank + 1) * 0.05
+                                       for name, value in clean.items()}}
+                                   for sigma in config["robustness"]["sigmas"]]}
         run = output / "signature" / "runs" / "fake"
         atomic_json(run / "metric.json", metric)
         atomic_json(run / "history.json", [{"round": config["rounds"], "status": "completed"}])
@@ -118,6 +130,42 @@ class ScenarioTests(unittest.TestCase):
         self.assertEqual(self.config.read_bytes(), self.original)
         self.assertIn("Cenários: 7", self.stdout.getvalue())
         self.assertIn("70 treinamentos pendentes", self.stdout.getvalue())
+
+    def test_cifar10c_scenarios_consolidate_all_conditions_and_paired_overall(self):
+        self.base.update(dataset="cifar10", size=32)
+        atomic_json(self.config, self.base)
+        configured = self.config.read_bytes()
+        self.main("--runs", "2")
+        self.assertEqual(self.trainer.call_count, 14)
+        self.assertEqual(len(self.summaries()), 7)
+        accuracies = [0.8 - 0.038, 0.81 - 0.076]
+        drops = [0.038, 0.076]
+        for path in self.summaries():
+            summary = json.loads(path.read_text())
+            self.assertEqual(summary["completed_runs"], 2)
+            robustness = summary["statistics"]["robustness"]
+            self.assertEqual(robustness["dataset"], "cifar10c")
+            self.assertEqual(len(robustness["conditions"]), 75)
+            overall = robustness["overall"]
+            self.assertEqual(overall["accuracy"]["n"], 2)
+            self.assertAlmostEqual(overall["accuracy"]["mean"], statistics.mean(accuracies))
+            self.assertAlmostEqual(overall["accuracy_drop"]["std"], statistics.stdev(drops))
+        with (self.output / "consolidated_results.csv").open() as handle:
+            rows = list(csv.DictReader(handle))
+        self.assertEqual(len(rows), 7 * 77)
+        self.assertEqual(sum(row["evaluation"] == "cifar10c" for row in rows), 7 * 75)
+        for row in rows:
+            self.assertEqual(row["sigma"], "")
+            if row["evaluation"] == "cifar10c_overall":
+                self.assertEqual(row["completed_runs"], "2")
+                self.assertAlmostEqual(float(row["accuracy_mean"]), statistics.mean(accuracies))
+                self.assertAlmostEqual(float(row["accuracy_std"]), statistics.stdev(accuracies))
+                self.assertAlmostEqual(float(row["accuracy_drop_mean"]), statistics.mean(drops))
+                self.assertAlmostEqual(float(row["accuracy_drop_std"]), statistics.stdev(drops))
+        self.assertEqual(self.config.read_bytes(), configured)
+        self.trainer.reset_mock()
+        self.main("--runs", "2", "--resume")
+        self.trainer.assert_not_called()
 
     def test_options_alphas_no_dp_and_exclusions(self):
         scenarios = runner.build_scenarios(["iid", "dirichlet"], [1.0, 0.5, 0.1], [3, 5, 8], True,

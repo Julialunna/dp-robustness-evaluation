@@ -1,4 +1,5 @@
-"""Avaliação gaussiana final: somente inferência com o classificador global agregado."""
+"""Robustez final: ruído gaussiano no MedMNIST ou corrupções oficiais do CIFAR-10-C."""
+from dados import CIFAR10C_CORRUPTIONS
 from federado_embeddings import real_embeddings
 from federado_gerador import device_for
 from federado_modelo import evaluate, loader
@@ -6,19 +7,32 @@ from federado_modelo import evaluate, loader
 
 def evaluate_robustness(net, cfg, root, clean_loss, clean_metrics):
     options = cfg["robustness"]
-    seed = options.get("noise_seed", cfg["seed"])
+    cifar10 = cfg["dataset"] == "cifar10"
+    if cifar10:
+        test_conditions = [{"corruption": corruption, "severity": severity}
+                           for corruption in CIFAR10C_CORRUPTIONS for severity in range(1, 6)]
+        embedding_options = {}
+        result = {"dataset": "cifar10c"}
+    else:
+        seed = options.get("noise_seed", cfg["seed"])
+        test_conditions = [{"sigma": float(sigma)} for sigma in options.get("sigmas", [0.0, 0.08, 0.16, 0.28])]
+        embedding_options = {"noise_seed": seed}
+        result = {"noise": "gaussian", "noise_seed": seed}
     clean = {"loss": clean_loss, **clean_metrics}
     conditions = []
-    for sigma in options.get("sigmas", [0.0, 0.08, 0.16, 0.28]):
-        if sigma == 0:
+    for condition in test_conditions:
+        if cifar10:
+            print(f"CIFAR-10-C: {condition['corruption']}, severidade {condition['severity']}/5", flush=True)
+        if condition.get("sigma") == 0:
             values = clean.copy()
         else:
-            features, labels = real_embeddings(cfg, root, "test", sigma=sigma, noise_seed=seed)
+            features, labels = real_embeddings(cfg, root, "test", **condition, **embedding_options)
             batches = loader(features, labels, cfg["batch_size"], input_space="embeddings")
             loss, metrics = evaluate(net, batches, device_for(cfg))
             values = {"loss": loss, **metrics}
-        conditions.append({"sigma": float(sigma), **values,
+        conditions.append({**condition, **values,
             **{f"{name}_drop": clean[name] - values[name]
                for name in ("accuracy", "balanced_accuracy", "f1_macro")},
             "loss_increase": values["loss"] - clean["loss"]})
-    return {"noise": "gaussian", "noise_seed": seed, "conditions": conditions}
+    result["conditions"] = conditions
+    return result

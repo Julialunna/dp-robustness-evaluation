@@ -7,6 +7,8 @@ salva o NPZ em data_dir, compartilhado entre seeds. CIFAR-10 usa 90%/10% do
 treino original para treino/validação, com divisão estratificada e seed fixa 42.
 Os metadados vêm de <data>/metadata, de ./metadata ou das definições internas de
 PathMNIST e CIFAR-10. Outros datasets/resoluções continuam aceitos por NPZ local.
+CIFAR-10-C usa os arquivos oficiais .npy em <data>/CIFAR-10-C, separados por
+corrupção e blocos de severidade, sem conversão para NPZ.
 """
 import json
 import os
@@ -37,6 +39,12 @@ PATHMNIST_LABELS = (
 CIFAR10_LABELS = (
     "airplane", "automobile", "bird", "cat", "deer",
     "dog", "frog", "horse", "ship", "truck",
+)
+CIFAR10C_CORRUPTIONS = (
+    "gaussian_noise", "shot_noise", "impulse_noise",
+    "defocus_blur", "glass_blur", "motion_blur", "zoom_blur",
+    "snow", "frost", "fog", "brightness", "contrast",
+    "elastic_transform", "pixelate", "jpeg_compression",
 )
 
 
@@ -126,12 +134,36 @@ def caminho_npz(flag, size, data_dir, destino, auto_download=True):
     return p
 
 
-def carregar(caminho, split, limite=0, seed=0):
+def caminho_cifar10c(data_dir, auto_download=True):
+    """Localiza a pasta dos arquivos oficiais ou baixa e extrai o conjunto uma vez."""
+    folder = os.path.join(data_dir, "CIFAR-10-C")
+    if not os.path.exists(os.path.join(folder, "labels.npy")):
+        if not auto_download:
+            raise SystemExit(f"não achei CIFAR-10-C em {folder} (e o download automático está desligado)")
+        from torchvision.datasets.utils import download_and_extract_archive
+
+        download_and_extract_archive("https://zenodo.org/records/2535967/files/CIFAR-10-C.tar",
+                                     data_dir, md5="56bf5dcef84df0e2308c6dcbcbbd8499")
+    return folder
+
+
+def carregar(caminho, split, limite=0, seed=0, *, corruption=None, severity=1):
     """(imagens uint8 (N, H, W[, C]), rótulos int64 (N,)) de um split. limite > 0 sorteia esse número de linhas
-    (sempre as mesmas para a mesma semente), para testes rápidos."""
-    with np.load(caminho) as z:
-        x = z[f"{split}_images"]
-        y = np.asarray(z[f"{split}_labels"]).reshape(len(x), -1)[:, 0].astype(np.int64)
+    (sempre as mesmas para a mesma semente), para testes rápidos.
+    Com corruption, caminho é a pasta CIFAR-10-C; severity seleciona um dos cinco blocos do teste.
+    """
+    if corruption is None:
+        with np.load(caminho) as z:
+            x = z[f"{split}_images"]
+            y = np.asarray(z[f"{split}_labels"]).reshape(len(x), -1)[:, 0].astype(np.int64)
+    else:
+        if split != "test" or severity not in range(1, 6):
+            raise ValueError("CIFAR-10-C requer split='test' e severity entre 1 e 5")
+        n = HF_CIFAR10["counts"]["test"]
+        start, stop = (severity - 1) * n, severity * n
+        x = np.load(os.path.join(caminho, f"{corruption}.npy"), mmap_mode="r")[start:stop]
+        # As cinco severidades preservam os mesmos rótulos do teste limpo.
+        y = np.load(os.path.join(caminho, "labels.npy"), mmap_mode="r")[:n].astype(np.int64)
     if limite and len(x) > limite:
         idx = np.sort(np.random.default_rng(seed).choice(len(x), limite, replace=False))
         x, y = x[idx], y[idx]

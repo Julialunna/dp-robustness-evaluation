@@ -1,5 +1,6 @@
 """Orquestração em processos reais, sem GPU, Flower ou download de dados."""
 import io
+import importlib.util
 import json
 import math
 import os
@@ -273,6 +274,71 @@ class HuggingFacePreparationTests(unittest.TestCase):
             self.assertEqual(list(Path(folder).iterdir()), [])
 
 
+class Cifar10CLoadingTests(unittest.TestCase):
+    def test_corruptions_and_severities_preserve_images_labels_and_sampling(self):
+        n = dados.HF_CIFAR10["counts"]["test"]
+        source_images = np.arange(5 * n * 12, dtype=np.uint8).reshape(5 * n, 2, 2, 3)
+        source_labels = (np.arange(n) % 10).astype(np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "CIFAR-10-C"
+            root.mkdir()
+            np.save(root / "labels.npy", source_labels)
+            self.assertEqual(dados.caminho_cifar10c(folder, auto_download=False), str(root))
+            for corruption, offset, repeats in (("fog", 0, 5), ("gaussian_noise", 100, 1)):
+                expected_images = source_images + np.uint8(offset)
+                np.save(root / f"{corruption}.npy", expected_images)
+                np.save(root / "labels.npy", np.tile(source_labels, repeats))
+                for severity in range(1, 6):
+                    with self.subTest(corruption=corruption, severity=severity):
+                        images, labels = dados.carregar(root, "test", corruption=corruption, severity=severity)
+                        start, stop = (severity - 1) * n, severity * n
+                        np.testing.assert_array_equal(images, expected_images[start:stop])
+                        np.testing.assert_array_equal(labels, source_labels)
+                        self.assertEqual(labels.dtype, np.int64)
+                        selected = np.sort(np.random.default_rng(42).choice(n, 7, replace=False))
+                        small_images, small_labels = dados.carregar(root, "test", limite=7, seed=42,
+                                                                    corruption=corruption, severity=severity)
+                        np.testing.assert_array_equal(small_images, images[selected])
+                        np.testing.assert_array_equal(small_labels, labels[selected])
+                        del images
+
+
+class RobustnessEvaluationTests(unittest.TestCase):
+    def test_cifar10c_evaluates_all_conditions_with_the_same_model(self):
+        config = json.loads((Path(__file__).resolve().parents[1] / "config_federado.json").read_text())
+        config.update(dataset="cifar10", size=32)
+        clean = {"accuracy": 0.9, "balanced_accuracy": 0.8, "f1_macro": 0.7}
+        metrics = {"accuracy": 0.5, "balanced_accuracy": 0.4, "f1_macro": 0.3}
+        embeddings = unittest.mock.Mock(return_value=(np.zeros((1, 384), np.float32), np.array([0])))
+        batches, model = object(), object()
+        evaluate = unittest.mock.Mock(return_value=(0.6, metrics))
+        dependencies = {
+            "federado_embeddings": SimpleNamespace(real_embeddings=embeddings),
+            "federado_gerador": SimpleNamespace(device_for=lambda cfg: "cpu"),
+            "federado_modelo": SimpleNamespace(loader=lambda *args, **kwargs: batches, evaluate=evaluate),
+        }
+        path = Path(__file__).resolve().parents[1] / "federado_robustez.py"
+        spec = importlib.util.spec_from_file_location("robustness_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, dependencies), patch("sys.stdout", new_callable=io.StringIO):
+            spec.loader.exec_module(module)
+            result = module.evaluate_robustness(model, config, Path("output"), 0.2, clean)
+        self.assertEqual(result["dataset"], "cifar10c")
+        conditions = result["conditions"]
+        self.assertEqual(len(conditions), 75)
+        self.assertEqual({(row["corruption"], row["severity"]) for row in conditions},
+                         {(name, severity) for name in dados.CIFAR10C_CORRUPTIONS for severity in range(1, 6)})
+        self.assertEqual(embeddings.call_count, 75)
+        self.assertEqual(evaluate.call_count, 75)
+        for condition, request, evaluation in zip(conditions, embeddings.call_args_list, evaluate.call_args_list):
+            self.assertEqual(request.kwargs, {key: condition[key] for key in ("corruption", "severity")})
+            self.assertIs(evaluation.args[0], model)
+            self.assertIs(evaluation.args[1], batches)
+            for name in metrics:
+                self.assertAlmostEqual(condition[f"{name}_drop"], clean[name] - metrics[name])
+            self.assertAlmostEqual(condition["loss_increase"], 0.4)
+
+
 class SummaryTests(unittest.TestCase):
     def metric(self, value):
         return {f"test_{name}": value for name in experiment.METRICS}
@@ -297,6 +363,37 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result[0]["accuracy"]["mean"], 2)
         self.assertEqual(result[1]["accuracy"]["mean"], 4)
         self.assertAlmostEqual(result[1]["accuracy"]["std"], math.sqrt(8))
+
+    def test_cifar10c_overall_averages_conditions_before_summarizing_seeds(self):
+        records = []
+        pairs = [(name, severity) for name in dados.CIFAR10C_CORRUPTIONS for severity in range(1, 6)]
+        for clean, value, sign in ((0.9, 0.5, 1), (0.8, 0.7, -1)):
+            metric = self.metric(clean)
+            conditions = []
+            for index, (corruption, severity) in enumerate(pairs):
+                score = value + sign * (index - 37) / 1000
+                conditions.append({"corruption": corruption, "severity": severity,
+                    **{name: score for name in experiment.METRICS},
+                    **{f"{name}_drop": clean - score for name in experiment.METRICS[1:]},
+                    "loss_increase": score - clean})
+            metric["robustness"] = {"dataset": "cifar10c", "conditions": conditions}
+            records.append({"metric": metric})
+        result = experiment.summarize([*records, {"seed": 99}])["robustness"]
+        self.assertEqual(result["dataset"], "cifar10c")
+        self.assertEqual(len(result["conditions"]), 75)
+        self.assertEqual(result["conditions"][0]["corruption"], "gaussian_noise")
+        self.assertEqual(result["conditions"][0]["severity"], 1)
+        overall = result["overall"]
+        for name in experiment.METRICS:
+            np.testing.assert_allclose(overall[name]["values"], [0.5, 0.7])
+            self.assertEqual(overall[name]["n"], 2)
+            self.assertAlmostEqual(overall[name]["std"], math.sqrt(0.02))
+        for name in experiment.METRICS[1:]:
+            np.testing.assert_allclose(overall[f"{name}_drop"]["values"], [0.4, 0.1])
+            self.assertAlmostEqual(overall[f"{name}_drop"]["std"], math.sqrt(0.045))
+        single = experiment.summarize(records[:1])["robustness"]["overall"]["accuracy"]
+        self.assertEqual(single["n"], 1)
+        self.assertIsNone(single["std"])
 
 if __name__ == "__main__":
     unittest.main()

@@ -11,7 +11,7 @@ import statistics
 import sys
 
 from artefatos import atomic_json, atomic_write
-from experiment import run_experiment
+from experiment import run_experiment, summarize
 from experiment_resume import experiment_seeds, load_resume_state, resolve_config
 
 
@@ -87,16 +87,39 @@ def inspect_scenario(folder, config, config_base_dir, runs, base_seed, resume):
 
 def consolidated_rows(config, records):
     completed = [record["metric"] for record in records if "metric" in record]
+    dp = config["generator"]["dp"]
+    base_row = {"dataset": config["dataset"], "partition": config["partition"],
+                "alpha": config["alpha"] if config["partition"] == "dirichlet" else None,
+                "dp_enabled": dp["enabled"], "epsilon": dp["epsilon"] if dp["enabled"] else None,
+                "completed_runs": len(completed)}
+    if config["dataset"] == "cifar10":
+        if not completed:
+            return
+        summary = summarize(records)
+        clean = {**summary["clean"],
+                 **{f"{name}_drop": {"mean": 0.0, "std": 0.0 if len(completed) > 1 else None}
+                    for name in REPORT_METRICS}}
+        evaluations = [({"evaluation": "clean"}, clean)]
+        if "robustness" in summary:
+            evaluations += [({"evaluation": "cifar10c", "corruption": condition["corruption"],
+                              "severity": condition["severity"]}, condition)
+                             for condition in summary["robustness"]["conditions"]]
+            evaluations.append(({"evaluation": "cifar10c_overall"}, summary["robustness"]["overall"]))
+        for condition, scores in evaluations:
+            row = {**base_row, "sigma": None, **condition}
+            for name in REPORT_METRICS:
+                for suffix in ("", "_drop"):
+                    metric_stats = scores[f"{name}{suffix}"]
+                    for stat in ("mean", "std"):
+                        row[f"{name}{suffix}_{stat}"] = metric_stats[stat]
+            yield row
+        return
     options = config.get("robustness", {})
     sigmas = [0.0]
     if options.get("enabled", False):
         sigmas += [sigma for sigma in options.get("sigmas", [0.0, 0.08, 0.16, 0.28]) if sigma != 0]
-    dp = config["generator"]["dp"]
     for sigma in sigmas:
-        row = {"dataset": config["dataset"], "partition": config["partition"],
-               "alpha": config["alpha"] if config["partition"] == "dirichlet" else None,
-               "dp_enabled": dp["enabled"], "epsilon": dp["epsilon"] if dp["enabled"] else None,
-               "sigma": sigma, "completed_runs": len(completed)}
+        row = {**base_row, "sigma": sigma}
         for name in REPORT_METRICS:
             clean = [metric[f"test_{name}"] for metric in completed]
             values = clean if sigma == 0 else [
@@ -125,7 +148,10 @@ def write_consolidated(destination):
             records = summary["runs"]
         rows.extend(consolidated_rows(config, records))
     buffer = io.StringIO(newline="")
-    writer = csv.DictWriter(buffer, fieldnames=CSV_COLUMNS)
+    columns = CSV_COLUMNS.copy()
+    if any("evaluation" in row for row in rows):
+        columns.extend(["evaluation", "corruption", "severity"])
+    writer = csv.DictWriter(buffer, fieldnames=columns)
     writer.writeheader()
     writer.writerows(rows)
     atomic_write(destination / "consolidated_results.csv",

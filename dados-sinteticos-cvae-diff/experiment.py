@@ -34,11 +34,22 @@ def summarize(records):
                         for name in METRICS}}
     if "robustness" in completed[0]:
         first = completed[0]["robustness"]
-        result["robustness"] = {"noise": first["noise"], "noise_seed": first["noise_seed"],
-            "conditions": [{"sigma": condition["sigma"],
+        cifar10c = first.get("dataset") == "cifar10c"
+        condition_keys = ("corruption", "severity") if cifar10c else ("sigma",)
+        names = METRICS
+        if cifar10c:
+            names += ("accuracy_drop", "balanced_accuracy_drop", "f1_macro_drop", "loss_increase")
+        result["robustness"] = {
+            **{key: value for key, value in first.items() if key != "conditions"},
+            "conditions": [{**{key: condition[key] for key in condition_keys},
                 **{name: stats([row["robustness"]["conditions"][i][name] for row in completed])
-                   for name in METRICS}}
+                   for name in names}}
                 for i, condition in enumerate(first["conditions"])]}
+        if cifar10c:
+            # Cada seed contribui com uma média das 75 condições; n continua sendo o número de seeds.
+            result["robustness"]["overall"] = {
+                name: stats([statistics.mean(condition[name] for condition in row["robustness"]["conditions"])
+                             for row in completed]) for name in names}
     return result
 
 
