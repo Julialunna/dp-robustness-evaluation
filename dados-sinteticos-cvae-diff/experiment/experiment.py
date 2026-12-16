@@ -71,7 +71,7 @@ def flat_metrics(stats):
     return out
 
 
-def format_summary_table(stats):
+def format_summary_table(stats, aggregation=None):
     """Monta tabela legível (média +/- std) para aparecer direto nos logs."""
     if not stats or "clean" not in stats:
         return ""
@@ -84,7 +84,8 @@ def format_summary_table(stats):
         std = entry["std"] * scale
         return f"{mean:.2f} +/- {std:.2f}%" if pct else f"{mean:.4f} +/- {std:.4f}"
 
-    lines = ["", "=== RESUMO FINAL (media +/- std) ==="]
+    tag = f" [{aggregation}]" if aggregation else ""
+    lines = ["", f"=== RESUMO FINAL{tag} (media +/- std) ==="]
     header = f"{'Condicao':<14} | {'Loss':<17} | {'Accuracy':<17} | {'Bal. Accuracy':<17} | {'F1-Macro':<17}"
     lines.append(header)
     lines.append("-" * len(header))
@@ -119,13 +120,14 @@ def run_experiment(config_path, runs=5, output=None, base_seed=None, *, resume_s
     # Congela o default antes de mudar cfg.seed em cada repetição.
     options.setdefault("noise_seed", cfg["seed"])
     seeds = random.Random(base_seed).sample(range(2**31), runs)
+    aggregation = cfg.get("aggregation", "fedavg")
     if resume_state is not None:
         from experiment_resume import prepare_run
         group, records = resume_state
         destination = group.parent
     else:
         destination = Path(output).resolve() if output is not None else Path(cfg["output"]) / "experiments"
-        group = destination / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+        group = destination / f"{aggregation}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}"
         group.mkdir(parents=True)
         atomic_json(group / "config.json", cfg)
         records = []
@@ -140,6 +142,7 @@ def run_experiment(config_path, runs=5, output=None, base_seed=None, *, resume_s
     def save_summary():
         stats = summarize(records)
         atomic_json(group / "summary.json", {
+            "aggregation": aggregation,
             "base_seed": base_seed, "seeds": seeds,
             "requested_runs": runs,
             "completed_runs": sum("metric" in row for row in records),
@@ -153,7 +156,7 @@ def run_experiment(config_path, runs=5, output=None, base_seed=None, *, resume_s
 
     stats = save_summary()
     cache_dir = os.environ.get("MEDMNIST_CACHE_DIR") or str(Path(tempfile.gettempdir()) / "medmnist_cache")
-    print(f"Experimento: {group}\nSeeds: {seeds}", flush=True)
+    print(f"Experimento: {group}\nAgregação: {aggregation}\nSeeds: {seeds}", flush=True)
     for i, record in enumerate(records, 1):
         if resume_state is not None:
             if not prepare_run(group, record, cfg):
@@ -168,7 +171,7 @@ def run_experiment(config_path, runs=5, output=None, base_seed=None, *, resume_s
         record.update(run_dir=str(metric_path.parent), metric=json.loads(metric_path.read_text()))
         cleanup_caches(record["output"])
         stats = save_summary()
-    table = format_summary_table(stats)
+    table = format_summary_table(stats, aggregation=aggregation)
     if table:
         print(table, flush=True)
     print(f"Concluídos: {runs}/{runs}. Resumo: {group / 'summary.json'}", flush=True)

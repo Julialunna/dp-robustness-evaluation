@@ -20,6 +20,13 @@ def load_config(path):
     cfg.setdefault("input_space", "images")
     if cfg["input_space"] not in ("images", "embeddings"):
         raise ValueError("input_space deve ser images ou embeddings")
+    cfg.setdefault("aggregation", "fedavg")
+    if cfg["aggregation"] not in ("fedavg", "fedprox", "fednova", "feddyn"):
+        raise ValueError("aggregation deve ser fedavg, fedprox, fednova ou feddyn")
+    for key, default in (("fedprox_mu", 0.01), ("feddyn_alpha", 0.01)):
+        value = cfg.setdefault(key, default)
+        if isinstance(value, bool) or not isinstance(value, (int, float)) or not math.isfinite(value) or value <= 0:
+            raise ValueError(f"{key} deve ser um número finito positivo")
     if cfg["input_space"] == "embeddings":
         from extrator import DIMS
         if cfg.get("generator", {}).get("backbone") not in DIMS:
