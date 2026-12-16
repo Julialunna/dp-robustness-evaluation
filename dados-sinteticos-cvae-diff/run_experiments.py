@@ -92,7 +92,8 @@ def consolidated_rows(config, records):
                 "alpha": config["alpha"] if config["partition"] == "dirichlet" else None,
                 "dp_enabled": dp["enabled"], "epsilon": dp["epsilon"] if dp["enabled"] else None,
                 "completed_runs": len(completed)}
-    if config["dataset"] == "cifar10":
+    if config["dataset"] in ("cifar10", "tissuemnist"):
+        benchmark = f"{config['dataset']}c"
         if not completed:
             return
         summary = summarize(records)
@@ -101,10 +102,10 @@ def consolidated_rows(config, records):
                     for name in REPORT_METRICS}}
         evaluations = [({"evaluation": "clean"}, clean)]
         if "robustness" in summary:
-            evaluations += [({"evaluation": "cifar10c", "corruption": condition["corruption"],
+            evaluations += [({"evaluation": benchmark, "corruption": condition["corruption"],
                               "severity": condition["severity"]}, condition)
                              for condition in summary["robustness"]["conditions"]]
-            evaluations.append(({"evaluation": "cifar10c_overall"}, summary["robustness"]["overall"]))
+            evaluations.append(({"evaluation": f"{benchmark}_overall"}, summary["robustness"]["overall"]))
         for condition, scores in evaluations:
             row = {**base_row, "sigma": None, **condition}
             for name in REPORT_METRICS:

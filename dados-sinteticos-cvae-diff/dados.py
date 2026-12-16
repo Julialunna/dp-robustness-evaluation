@@ -6,12 +6,14 @@ Se faltar e auto_download=True, baixa o espelho comunitário fixado por commit,
 salva o NPZ em data_dir, compartilhado entre seeds. CIFAR-10 usa 90%/10% do
 treino original para treino/validação, com divisão estratificada e seed fixa 42.
 Os metadados vêm de <data>/metadata, de ./metadata ou das definições internas de
-PathMNIST e CIFAR-10. Outros datasets/resoluções continuam aceitos por NPZ local.
+PathMNIST e CIFAR-10. TissueMNIST usa o NPZ oficial com MD5 dos metadados.
 CIFAR-10-C usa os arquivos oficiais .npy em <data>/CIFAR-10-C, separados por
 corrupção e blocos de severidade, sem conversão para NPZ.
+TissueMNIST-C aplica os operadores oficiais por lote sobre o teste limpo 224x224.
 """
 import json
 import os
+from copy import deepcopy
 
 import numpy as np
 
@@ -48,6 +50,38 @@ CIFAR10C_CORRUPTIONS = (
 )
 
 
+def corrupcoes_tissuemnist():
+    """Registro oficial; importado apenas quando TissueMNIST-C é solicitado."""
+    from medmnistc.corruptions.registry import CORRUPTIONS_DS
+    return CORRUPTIONS_DS["tissuemnist"]
+
+
+class TissueMNISTC:
+    """Vista por lotes do teste limpo, compatível com extrator.extrair()."""
+    def __init__(self, images, corruption, severity, rng_state=None):
+        if images.dtype != np.uint8 or images.ndim != 3 or images.shape[1:] != (224, 224):
+            raise ValueError("TissueMNIST-C requer imagens em cinza uint8 de 224x224")
+        if type(severity) is not int or severity not in range(1, 6):
+            raise ValueError("Severidade deve estar entre 1 e 5")
+        self.images, self.severity = images, severity - 1
+        self.corruptor = deepcopy(corrupcoes_tissuemnist()[corruption])
+        self.rng = np.random.default_rng(0)  # seed padrão do DatasetManager oficial
+        if rng_state is not None:
+            self.rng.bit_generator.state = rng_state
+        self.corruptor.rng = self.rng
+
+    def __len__(self):
+        return len(self.images)
+
+    def __getitem__(self, batch):
+        from PIL import Image
+
+        # A API oficial aplica em RGB e reconverte TissueMNIST para cinza.
+        return np.stack([np.asarray(Image.fromarray(self.corruptor.apply(
+            Image.fromarray(image).convert("RGB"), self.severity)).convert("L"))
+            for image in self.images[batch]])
+
+
 def metadados(flag, data_dir):
     for d in (os.path.join(data_dir, "metadata"), os.path.join(AQUI, "metadata")):
         p = os.path.join(d, f"{flag}.json")
@@ -58,6 +92,15 @@ def metadados(flag, data_dir):
         labels, counts = PATHMNIST_LABELS, HF_PATHMNIST["counts"]
     elif flag == "cifar10":
         labels, counts = CIFAR10_LABELS, HF_CIFAR10["counts"]
+    elif flag == "tissuemnist":
+        from medmnist import INFO
+
+        info = INFO[flag]
+        return {"flag": flag, "task": info["task"], "n_classes": len(info["label"]),
+                "n_channels": info["n_channels"], "labels": info["label"],
+                "n_samples": info["n_samples"],
+                "archives": {str(size): {"url": info[f"url_{size}"], "md5": info[f"MD5_{size}"]}
+                             for size in (64, 128, 224)}}
     else:
         raise SystemExit(f"sem metadados para {flag!r} (procurei em {data_dir}/metadata e {AQUI}/metadata)")
     return {"flag": flag, "n_classes": len(labels), "n_channels": 3,
@@ -130,7 +173,13 @@ def caminho_npz(flag, size, data_dir, destino, auto_download=True):
     if not auto_download:
         raise SystemExit(f"não achei {nome} em {data_dir} nem em {destino} (e o download automático está desligado)")
     p = os.path.join(data_dir, nome)
-    _baixar_huggingface(flag, size, p)
+    if flag == "tissuemnist":
+        from torchvision.datasets.utils import download_url
+
+        spec = metadados(flag, data_dir)["archives"][str(size)]
+        download_url(spec["url"], data_dir, filename=nome, md5=spec["md5"])
+    else:
+        _baixar_huggingface(flag, size, p)
     return p
 
 
