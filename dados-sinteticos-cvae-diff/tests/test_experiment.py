@@ -1,5 +1,6 @@
 """Orquestração em processos reais, sem GPU, Flower ou download de dados."""
 import io
+import importlib.util
 import json
 import math
 import os
@@ -209,6 +210,13 @@ class HuggingFacePreparationTests(unittest.TestCase):
         self.assertEqual(meta["n_samples"], {"train": 89996, "val": 10004, "test": 7180})
         self.assertEqual(meta["n_classes"], 9)
         self.assertEqual(meta["labels"]["8"], "colorectal adenocarcinoma epithelium")
+        expected = dados.metadados("tissuemnist", "missing")
+        with tempfile.TemporaryDirectory() as folder, patch.object(dados, "AQUI", folder):
+            tissue = dados.metadados("tissuemnist", folder)
+        for key in ("task", "n_classes", "n_channels", "labels", "n_samples"):
+            self.assertEqual(tissue[key], expected[key])
+        self.assertEqual(tissue["archives"]["224"]["url"], expected["archives"]["224"]["url"])
+        self.assertEqual(tissue["archives"]["224"]["md5"], expected["archives"]["224"]["md5"])
 
     def test_cifar10_preparation_uses_stratified_split_and_existing_npz_interface(self):
         rows = [{"img": np.full((32, 32, 3), i, dtype=np.uint8), "label": i % 10}
@@ -273,6 +281,139 @@ class HuggingFacePreparationTests(unittest.TestCase):
             self.assertEqual(list(Path(folder).iterdir()), [])
 
 
+class Cifar10CLoadingTests(unittest.TestCase):
+    def test_corruptions_and_severities_preserve_images_labels_and_sampling(self):
+        n = dados.HF_CIFAR10["counts"]["test"]
+        source_images = np.arange(5 * n * 12, dtype=np.uint8).reshape(5 * n, 2, 2, 3)
+        source_labels = (np.arange(n) % 10).astype(np.uint8)
+        with tempfile.TemporaryDirectory() as folder:
+            root = Path(folder) / "CIFAR-10-C"
+            root.mkdir()
+            np.save(root / "labels.npy", source_labels)
+            self.assertEqual(dados.caminho_cifar10c(folder, auto_download=False), str(root))
+            for corruption, offset, repeats in (("fog", 0, 5), ("gaussian_noise", 100, 1)):
+                expected_images = source_images + np.uint8(offset)
+                np.save(root / f"{corruption}.npy", expected_images)
+                np.save(root / "labels.npy", np.tile(source_labels, repeats))
+                for severity in range(1, 6):
+                    with self.subTest(corruption=corruption, severity=severity):
+                        images, labels = dados.carregar(root, "test", corruption=corruption, severity=severity)
+                        start, stop = (severity - 1) * n, severity * n
+                        np.testing.assert_array_equal(images, expected_images[start:stop])
+                        np.testing.assert_array_equal(labels, source_labels)
+                        self.assertEqual(labels.dtype, np.int64)
+                        selected = np.sort(np.random.default_rng(42).choice(n, 7, replace=False))
+                        small_images, small_labels = dados.carregar(root, "test", limite=7, seed=42,
+                                                                    corruption=corruption, severity=severity)
+                        np.testing.assert_array_equal(small_images, images[selected])
+                        np.testing.assert_array_equal(small_labels, labels[selected])
+                        del images
+
+
+class RobustnessEvaluationTests(unittest.TestCase):
+    def test_tissuemnistc_uses_existing_embeddings_evaluation_cache_summary_and_csv(self):
+        import copy
+        import torch
+        from PIL import Image
+        import extrator
+        from federado_embeddings import real_embeddings
+        from federado_robustez import evaluate_robustness
+        from federado_modelo import evaluate, loader
+        from run_experiments import consolidated_rows
+
+        class Backbone(torch.nn.Module):
+            def forward(self, x):
+                assert x.shape[1:] == (3, 224, 224)
+                return x.mean((2, 3)).repeat(1, 128)
+
+        cfg = json.loads((Path(__file__).resolve().parents[1] / "config_federado.json").read_text())
+        cfg.update(dataset="tissuemnist", size=224, num_clients=9, device="cpu", limit_eval=0)
+        cfg["generator"]["embedding_batch"] = 1
+        images = np.random.default_rng(7).integers(0, 256, (2, 224, 224), dtype=np.uint8)
+        labels = np.array([0, 7], dtype=np.int64)
+        with tempfile.TemporaryDirectory() as folder, patch("sys.stdout", new_callable=io.StringIO), \
+                patch("extrator.construir", side_effect=lambda *args: Backbone()) as backbone:
+            cfg["data"] = folder
+            np.savez(Path(folder) / "tissuemnist_224.npz", test_images=images, test_labels=labels[:, None])
+            for severity in (0, 6, True):
+                with self.assertRaises(ValueError):
+                    real_embeddings(cfg, folder, "test", corruption="impulse_noise", severity=severity)
+            net = torch.nn.Linear(384, 8)
+            before = copy.deepcopy(net.state_dict())
+            clean_x, clean_y = real_embeddings(cfg, folder, "test")
+            loss, clean = evaluate(net, loader(clean_x, clean_y, 2, input_space="embeddings"), "cpu")
+            result = evaluate_robustness(net, cfg, folder, loss, clean)
+            self.assertEqual(result["dataset"], "tissuemnistc")
+            self.assertEqual(len(result["conditions"]), 40)
+            self.assertEqual(backbone.call_count, 41)
+            for key in before:
+                torch.testing.assert_close(net.state_dict()[key], before[key])
+            # Compara o ruído com a sequência RGB -> operador -> cinza do DatasetManager.
+            operator = copy.deepcopy(dados.corrupcoes_tissuemnist()["impulse_noise"])
+            operator.rng = np.random.default_rng(0)
+            for severity in range(1, 6):
+                pixels = np.stack([np.asarray(Image.fromarray(operator.apply(
+                    Image.fromarray(image).convert("RGB"), severity - 1)).convert("L")) for image in images])
+                expected = extrator._um_lote(Backbone(), pixels, "cpu").numpy()
+                actual, actual_y = real_embeddings(cfg, folder, "test", corruption="impulse_noise", severity=severity)
+                np.testing.assert_allclose(actual, expected, atol=1e-6)
+                np.testing.assert_array_equal(actual_y, labels)
+            cfg["seed"] += 1
+            self.assertEqual(evaluate_robustness(net, cfg, folder, loss, clean), result)
+            self.assertEqual(backbone.call_count, 41)
+            metric = {"test_loss": loss, **{f"test_{key}": value for key, value in clean.items()}, "robustness": result}
+            records = [{"metric": metric}, {"metric": metric}]
+            summary = experiment.summarize(records)
+            self.assertEqual(summary["robustness"]["overall"]["accuracy"]["n"], 2)
+            rows = list(consolidated_rows(cfg, records))
+            self.assertEqual(len(rows), 42)
+            self.assertEqual(rows[-1]["evaluation"], "tissuemnistc_overall")
+            self.assertTrue(all(row["sigma"] is None for row in rows))
+            for cache in Path(folder).glob("embeddings/**/*.npz"):
+                with np.load(cache) as z:
+                    self.assertNotIn("images", z.files)
+            with patch("torchvision.datasets.utils.download_url") as download:
+                destination = str(Path(folder) / "download")
+                dados.caminho_npz("tissuemnist", 224, destination, destination)
+                archive = dados.metadados("tissuemnist", folder)["archives"]["224"]
+                download.assert_called_once_with(archive["url"], destination,
+                    filename="tissuemnist_224.npz", md5=archive["md5"])
+
+    def test_cifar10c_evaluates_all_conditions_with_the_same_model(self):
+        config = json.loads((Path(__file__).resolve().parents[1] / "config_federado.json").read_text())
+        config.update(dataset="cifar10", size=32)
+        clean = {"accuracy": 0.9, "balanced_accuracy": 0.8, "f1_macro": 0.7}
+        metrics = {"accuracy": 0.5, "balanced_accuracy": 0.4, "f1_macro": 0.3}
+        embeddings = unittest.mock.Mock(return_value=(np.zeros((1, 384), np.float32), np.array([0])))
+        batches, model = object(), object()
+        evaluate = unittest.mock.Mock(return_value=(0.6, metrics))
+        dependencies = {
+            "federado_embeddings": SimpleNamespace(real_embeddings=embeddings),
+            "federado_gerador": SimpleNamespace(device_for=lambda cfg: "cpu"),
+            "federado_modelo": SimpleNamespace(loader=lambda *args, **kwargs: batches, evaluate=evaluate),
+        }
+        path = Path(__file__).resolve().parents[1] / "federado_robustez.py"
+        spec = importlib.util.spec_from_file_location("robustness_under_test", path)
+        module = importlib.util.module_from_spec(spec)
+        with patch.dict(sys.modules, dependencies), patch("sys.stdout", new_callable=io.StringIO):
+            spec.loader.exec_module(module)
+            result = module.evaluate_robustness(model, config, Path("output"), 0.2, clean)
+        self.assertEqual(result["dataset"], "cifar10c")
+        conditions = result["conditions"]
+        self.assertEqual(len(conditions), 75)
+        self.assertEqual({(row["corruption"], row["severity"]) for row in conditions},
+                         {(name, severity) for name in dados.CIFAR10C_CORRUPTIONS for severity in range(1, 6)})
+        self.assertEqual(embeddings.call_count, 75)
+        self.assertEqual(evaluate.call_count, 75)
+        for condition, request, evaluation in zip(conditions, embeddings.call_args_list, evaluate.call_args_list):
+            self.assertEqual(request.kwargs, {key: condition[key] for key in ("corruption", "severity")})
+            self.assertIs(evaluation.args[0], model)
+            self.assertIs(evaluation.args[1], batches)
+            for name in metrics:
+                self.assertAlmostEqual(condition[f"{name}_drop"], clean[name] - metrics[name])
+            self.assertAlmostEqual(condition["loss_increase"], 0.4)
+
+
 class SummaryTests(unittest.TestCase):
     def metric(self, value):
         return {f"test_{name}": value for name in experiment.METRICS}
@@ -297,6 +438,37 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(result[0]["accuracy"]["mean"], 2)
         self.assertEqual(result[1]["accuracy"]["mean"], 4)
         self.assertAlmostEqual(result[1]["accuracy"]["std"], math.sqrt(8))
+
+    def test_cifar10c_overall_averages_conditions_before_summarizing_seeds(self):
+        records = []
+        pairs = [(name, severity) for name in dados.CIFAR10C_CORRUPTIONS for severity in range(1, 6)]
+        for clean, value, sign in ((0.9, 0.5, 1), (0.8, 0.7, -1)):
+            metric = self.metric(clean)
+            conditions = []
+            for index, (corruption, severity) in enumerate(pairs):
+                score = value + sign * (index - 37) / 1000
+                conditions.append({"corruption": corruption, "severity": severity,
+                    **{name: score for name in experiment.METRICS},
+                    **{f"{name}_drop": clean - score for name in experiment.METRICS[1:]},
+                    "loss_increase": score - clean})
+            metric["robustness"] = {"dataset": "cifar10c", "conditions": conditions}
+            records.append({"metric": metric})
+        result = experiment.summarize([*records, {"seed": 99}])["robustness"]
+        self.assertEqual(result["dataset"], "cifar10c")
+        self.assertEqual(len(result["conditions"]), 75)
+        self.assertEqual(result["conditions"][0]["corruption"], "gaussian_noise")
+        self.assertEqual(result["conditions"][0]["severity"], 1)
+        overall = result["overall"]
+        for name in experiment.METRICS:
+            np.testing.assert_allclose(overall[name]["values"], [0.5, 0.7])
+            self.assertEqual(overall[name]["n"], 2)
+            self.assertAlmostEqual(overall[name]["std"], math.sqrt(0.02))
+        for name in experiment.METRICS[1:]:
+            np.testing.assert_allclose(overall[f"{name}_drop"]["values"], [0.4, 0.1])
+            self.assertAlmostEqual(overall[f"{name}_drop"]["std"], math.sqrt(0.045))
+        single = experiment.summarize(records[:1])["robustness"]["overall"]["accuracy"]
+        self.assertEqual(single["n"], 1)
+        self.assertIsNone(single["std"])
 
 if __name__ == "__main__":
     unittest.main()
