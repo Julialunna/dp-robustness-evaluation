@@ -33,6 +33,7 @@ def main(argv=None):
     print(f"Configuração: {config_path}", flush=True)
     print(f"Dados de treino: {'sintéticos' if cfg['use_synthetic'] else 'reais (sem geração)'}", flush=True)
     print(f"Entrada do classificador: {cfg['input_space']}", flush=True)
+    print(f"Agregação: {cfg['aggregation']}", flush=True)
     print(f"Dispositivo: {device}; GPUs Ray por cliente: {cfg['client_gpus']}", flush=True)
     print(f"Simulação: até {parallel} cliente(s) simultâneo(s).", flush=True)
     print(f"Diretório de saída: {cfg['output']}", flush=True)
@@ -54,7 +55,7 @@ def main(argv=None):
         print(f"MLP: {[spec['input_dim'], *spec['hidden_dims'], classes]}, "
               f"dropout {spec['dropout']}; backbone congelado {spec['backbone']}", flush=True)
     #cria diretório para essa execução 
-    run_dir = root / "runs" / datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%S%fZ")
+    run_dir = root / "runs" / f"{cfg['aggregation']}_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%S%fZ')}"
     run_dir.mkdir(parents=True)
     atomic_json(run_dir / "config.json", cfg)
 
@@ -68,7 +69,7 @@ def main(argv=None):
 
     # Limita o pool de atores para controlar o uso de RAM pelos clientes.
     run_simulation(server_app=make_server_app(cfg, root, channels, classes, run_dir),
-        client_app=make_client_app(cfg, root, channels, classes), num_supernodes=cfg["num_clients"],
+        client_app=make_client_app(cfg, root, channels, classes, state_dir=run_dir), num_supernodes=cfg["num_clients"],
         backend_config={"init_args": {"num_cpus": ceil(parallel * client_cpus)},
                         "client_resources": {"num_cpus": client_cpus, "num_gpus": cfg["client_gpus"]}})
     if not (run_dir / "classifier.pt").exists():

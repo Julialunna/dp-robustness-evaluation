@@ -10,6 +10,9 @@ PathMNIST e CIFAR-10. Outros datasets/resoluções continuam aceitos por NPZ loc
 """
 import json
 import os
+import random
+import tempfile
+import time
 
 import numpy as np
 
@@ -85,6 +88,43 @@ def _converter_split_hf(rows, split, expected, *, size=64, n_classes=9, image_ke
     return images, labels
 
 
+def _baixar_cifar10_torchvision(target):
+    """Fallback oficial da Univ. de Toronto caso o Hugging Face retorne 429 Too Many Requests."""
+    from torchvision.datasets import CIFAR10
+
+    print("[Fallback torchvision] baixando CIFAR-10 direto de cs.toronto.edu...", flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tr_full = CIFAR10(root=tmp, train=True, download=True)
+        te_full = CIFAR10(root=tmp, train=False, download=True)
+        x_all = np.asarray(tr_full.data, dtype=np.uint8)
+        y_all = np.asarray(tr_full.targets, dtype=np.int64)
+        x_test = np.asarray(te_full.data, dtype=np.uint8)
+        y_test = np.asarray(te_full.targets, dtype=np.int64)
+    rng = np.random.default_rng(42)
+    train_idx, val_idx = [], []
+    for cls in range(10):
+        idx = rng.permutation(np.flatnonzero(y_all == cls))
+        nv = len(idx) // 10
+        val_idx.append(idx[:nv])
+        train_idx.append(idx[nv:])
+    tr_i = np.sort(np.concatenate(train_idx))
+    va_i = np.sort(np.concatenate(val_idx))
+    arrays = {
+        "source_repo": np.asarray("torchvision:CIFAR10"),
+        "source_revision": np.asarray("fallback"),
+        "split_seed": np.asarray(42),
+        "train_images": x_all[tr_i],
+        "train_labels": y_all[tr_i, None],
+        "val_images": x_all[va_i],
+        "val_labels": y_all[va_i, None],
+        "test_images": x_test,
+        "test_labels": y_test[:, None],
+    }
+    print(f"[Fallback torchvision] salvando {target}...", flush=True)
+    atomic_write(target, lambda fh: np.savez_compressed(fh, **arrays))
+    print(f"[ok] {target} (CIFAR-10 preparado via torchvision)", flush=True)
+
+
 def _baixar_huggingface(flag, size, target):
     if (flag, size) == ("pathmnist", 64):
         source, image_key, n_classes = HF_PATHMNIST, "image", 9
@@ -96,8 +136,30 @@ def _baixar_huggingface(flag, size, target):
     from datasets import load_dataset
 
     repo, revision = source["repo"], source["revision"]
-    print(f"[Hugging Face] baixando {repo}@{revision}...", flush=True)
-    dataset = load_dataset(repo, revision=revision)
+    dataset = None
+    last_error = None
+    for tentativa in range(1, 5):
+        try:
+            print(f"[Hugging Face] baixando {repo}@{revision}...", flush=True)
+            dataset = load_dataset(repo, revision=revision)
+            break
+        except Exception as exc:
+            last_error = exc
+            msg = str(exc)
+            retryable = ("429" in msg or "Too Many Requests" in msg
+                         or isinstance(exc, (OSError, TimeoutError)))
+            if not retryable:
+                raise
+            if tentativa < 4:
+                espera = 10 * (2 ** (tentativa - 1)) + random.uniform(0, 5)
+                print(f"[aviso] Hugging Face retornou erro ({exc}); tentando novamente em {espera:.0f}s...", flush=True)
+                time.sleep(espera)
+    if dataset is None:
+        if (flag, size) == ("cifar10", 32):
+            print(f"[aviso] Hugging Face indisponível ({last_error}); usando fallback torchvision.", flush=True)
+            _baixar_cifar10_torchvision(target)
+            return
+        raise last_error
     arrays = {"source_repo": np.asarray(repo), "source_revision": np.asarray(revision)}
     if flag == "cifar10":
         train_val = dataset["train"].train_test_split(test_size=0.1, seed=42, stratify_by_column="label")

@@ -2,8 +2,9 @@
 import random
 from pathlib import Path
 
+import numpy as np
 import torch
-from flwr.common import ndarrays_to_parameters
+from flwr.common import ndarrays_to_parameters, parameters_to_ndarrays
 from flwr.server import ServerApp, ServerAppComponents, ServerConfig
 from flwr.server.strategy import FedAvg
 
@@ -15,10 +16,18 @@ from federado_modelo import build_model, classifier_spec, evaluate, get_weights,
 
 class StrictFedAvg(FedAvg):
     """Uma rodada com falha interrompe o experimento e fica registrada nas métricas."""
-    def __init__(self, record_round, on_evaluate_success, **kwargs):
+    def __init__(self, record_round, on_evaluate_success, aggregation="fedavg",
+                 num_clients=1, feddyn_alpha=0.01, **kwargs):
         super().__init__(accept_failures=False, **kwargs)
         self.record_round = record_round
         self.on_evaluate_success = on_evaluate_success
+        self.aggregation = aggregation
+        self.num_clients = num_clients
+        self.feddyn_alpha = float(feddyn_alpha)
+        self.current_weights = (parameters_to_ndarrays(kwargs["initial_parameters"])
+                                if "initial_parameters" in kwargs else None)
+        self.feddyn_h = ([np.zeros_like(w) for w in self.current_weights]
+                         if self.current_weights is not None else None)
 
     def aggregate_fit(self, server_round, results, failures):
         if failures or not results:
@@ -26,7 +35,36 @@ class StrictFedAvg(FedAvg):
                                              "fit_failures": len(failures)})
             raise RuntimeError(f"Rodada {server_round} rejeitada: {len(results)} resultados e "
                                f"{len(failures)} falhas. Treinamento interrompido.")
-        parameters, metrics = super().aggregate_fit(server_round, results, failures)
+        if self.aggregation in ("fednova", "feddyn") and self.current_weights is not None:
+            client_weights = [parameters_to_ndarrays(res.parameters) for _, res in results]
+            if self.aggregation == "fednova":
+                total = sum(res.num_examples for _, res in results)
+                probs = [res.num_examples / total for _, res in results]
+                taus = [max(float(res.metrics.get("tau", 1.0)), 1.0) for _, res in results]
+                tau_eff = sum(p * t for p, t in zip(probs, taus))
+                new_weights = [
+                    (w_prev + tau_eff * sum(p * (w_k[i] - w_prev) / t
+                                            for p, t, w_k in zip(probs, taus, client_weights))).astype(w_prev.dtype, copy=False)
+                    for i, w_prev in enumerate(self.current_weights)
+                ]
+            else:
+                alpha = self.feddyn_alpha
+                inv_s = 1.0 / len(client_weights)
+                inv_k = 1.0 / max(self.num_clients, len(client_weights))
+                new_weights = []
+                for i, w_prev in enumerate(self.current_weights):
+                    delta_sum = sum(w_k[i] - w_prev for w_k in client_weights)
+                    self.feddyn_h[i] = (self.feddyn_h[i] - alpha * inv_k * delta_sum).astype(w_prev.dtype, copy=False)
+                    avg_w = inv_s * sum(w_k[i] for w_k in client_weights)
+                    new_weights.append((avg_w - self.feddyn_h[i] / alpha).astype(w_prev.dtype, copy=False))
+            self.current_weights = [w.copy() for w in new_weights]
+            parameters = ndarrays_to_parameters(new_weights)
+            metrics = (self.fit_metrics_aggregation_fn([(res.num_examples, res.metrics) for _, res in results])
+                       if self.fit_metrics_aggregation_fn else {})
+        else:
+            parameters, metrics = super().aggregate_fit(server_round, results, failures)
+            if parameters is not None:
+                self.current_weights = parameters_to_ndarrays(parameters)
         self.record_round(server_round, {"status": "trained", "fit_clients": len(results),
                                          "fit_failures": 0, **metrics})
         return parameters, metrics
@@ -113,6 +151,8 @@ def make_server_app(cfg, root, channels, classes, run_dir):
             record_round(server_round, {"status": "completed", **final_metrics})
 
         strategy = StrictFedAvg(record_round=record_round, on_evaluate_success=on_evaluate_success,
+            aggregation=cfg.get("aggregation", "fedavg"),
+            num_clients=cfg["num_clients"], feddyn_alpha=cfg.get("feddyn_alpha", 0.01),
             initial_parameters=ndarrays_to_parameters(get_weights(net)),
             fraction_fit=cfg["fraction_fit"], min_fit_clients=max(1, int(cfg["num_clients"] * cfg["fraction_fit"])),
             min_available_clients=cfg["num_clients"], fraction_evaluate=1.0,
