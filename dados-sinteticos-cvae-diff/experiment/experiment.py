@@ -35,11 +35,22 @@ def summarize(records):
                         for name in METRICS}}
     if "robustness" in completed[0]:
         first = completed[0]["robustness"]
-        result["robustness"] = {"noise": first["noise"], "noise_seed": first["noise_seed"],
-            "conditions": [{"sigma": condition["sigma"],
+        official = first.get("dataset") in ("cifar10c", "tissuemnistc")
+        condition_keys = ("corruption", "severity") if official else ("sigma",)
+        names = METRICS
+        if official:
+            names += ("accuracy_drop", "balanced_accuracy_drop", "f1_macro_drop", "loss_increase")
+        result["robustness"] = {
+            **{key: value for key, value in first.items() if key != "conditions"},
+            "conditions": [{**{key: condition[key] for key in condition_keys},
                 **{name: stats([row["robustness"]["conditions"][i][name] for row in completed])
-                   for name in METRICS}}
+                   for name in names}}
                 for i, condition in enumerate(first["conditions"])]}
+        if official:
+            # Cada seed contribui com a média das condições; n é o número de seeds.
+            result["robustness"]["overall"] = {
+                name: stats([statistics.mean(condition[name] for condition in row["robustness"]["conditions"])
+                             for row in completed]) for name in names}
     return result
 
 
@@ -62,12 +73,19 @@ def flat_metrics(stats):
         if stats["clean"][name]["std"] is not None:
             out[f"clean_{name}_std"] = round(stats["clean"][name]["std"], 6)
     if "robustness" in stats:
-        for cond in stats["robustness"]["conditions"]:
-            tag = f"sigma_{cond['sigma']:g}"
-            for name in METRICS:
-                out[f"{tag}_{name}"] = round(cond[name]["mean"], 6)
-                if cond[name]["std"] is not None:
-                    out[f"{tag}_{name}_std"] = round(cond[name]["std"], 6)
+        rob = stats["robustness"]
+        if "overall" in rob:
+            for name, entry in rob["overall"].items():
+                out[f"overall_{name}"] = round(entry["mean"], 6)
+                if entry["std"] is not None:
+                    out[f"overall_{name}_std"] = round(entry["std"], 6)
+        else:
+            for cond in rob["conditions"]:
+                tag = f"sigma_{cond['sigma']:g}"
+                for name in METRICS:
+                    out[f"{tag}_{name}"] = round(cond[name]["mean"], 6)
+                    if cond[name]["std"] is not None:
+                        out[f"{tag}_{name}_std"] = round(cond[name]["std"], 6)
     return out
 
 
@@ -91,7 +109,11 @@ def format_summary_table(stats, aggregation=None):
     lines.append("-" * len(header))
     rows = [("clean", stats["clean"])]
     if "robustness" in stats:
-        rows = [(f"sigma={c['sigma']:.2f}", c) for c in stats["robustness"]["conditions"]]
+        rob = stats["robustness"]
+        if "overall" in rob:
+            rows = [("clean", stats["clean"]), (f"{rob['dataset']}_all", rob["overall"])]
+        else:
+            rows = [(f"sigma={c['sigma']:.2f}", c) for c in rob["conditions"]]
     for label, row in rows:
         lines.append(
             f"{label:<14} | {fmt(row['loss'], pct=False):<17} | "

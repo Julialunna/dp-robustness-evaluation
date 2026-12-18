@@ -7,7 +7,12 @@ from artefatos import atomic_write
 
 
 def device_for(cfg):
-    return ("cuda" if torch.cuda.is_available() else "cpu") if cfg["device"] == "auto" else cfg["device"]
+    device = cfg["device"].strip().lower()
+    if device == "auto":
+        if torch.cuda.is_available():
+            return "cuda"
+        return "mps" if torch.backends.mps.is_available() else "cpu"
+    return device
 
 
 def prepare_client(cfg, cid, images, labels, folder):

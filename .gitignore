@@ -16,3 +16,4 @@ __pycache__/
 # Análises e gráficos locais (não subir)
 analise_local/
 results/
+old_results/

@@ -470,5 +470,25 @@ class SummaryTests(unittest.TestCase):
         self.assertEqual(single["n"], 1)
         self.assertIsNone(single["std"])
 
+        flat = experiment.flat_metrics(experiment.summarize(records))
+        self.assertIn("clean_accuracy", flat)
+        self.assertIn("overall_accuracy", flat)
+        self.assertIn("overall_accuracy_drop", flat)
+        table = experiment.format_summary_table(experiment.summarize(records), aggregation="fedprox")
+        self.assertIn("[fedprox]", table)
+        self.assertIn("cifar10c_all", table)
+
+    def test_load_config_validates_aggregation_options(self):
+        import federado_dados
+        base = json.loads((Path(__file__).resolve().parents[1] / "config_federado.json").read_text())
+        with tempfile.TemporaryDirectory() as folder:
+            cfg_path = Path(folder) / "cfg.json"
+            for agg in ("fedavg", "fedprox", "fednova", "feddyn"):
+                cfg_path.write_text(json.dumps({**base, "aggregation": agg}))
+                self.assertEqual(federado_dados.load_config(cfg_path)["aggregation"], agg)
+            cfg_path.write_text(json.dumps({**base, "aggregation": "invalid"}))
+            with self.assertRaises(ValueError):
+                federado_dados.load_config(cfg_path)
+
 if __name__ == "__main__":
     unittest.main()
