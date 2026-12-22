@@ -1,250 +1,165 @@
-"""
-Módulo do Servidor Federado (Flower Server).
-
-Gerencia:
-1. Agregação de parâmetros dos clientes via FedAvg.
-2. Avaliação global a cada rodada (Acurácia, Acurácia Balanceada, F1-Score).
-3. Avaliação de robustez contra ruído gaussiano (σ = 0.10, 0.25, 0.50) com taxas de retenção.
-"""
-
-import logging
+"""Servidor Flower/FedAvg com validação e teste reais centralizados."""
+import random
 from pathlib import Path
-from typing import Dict, List, Tuple
 
+import numpy as np
 import torch
-from flwr.common import Context, Metrics, NDArrays, ndarrays_to_parameters
+from flwr.common import ndarrays_to_parameters, parameters_to_ndarrays
 from flwr.server import ServerApp, ServerAppComponents, ServerConfig
 from flwr.server.strategy import FedAvg
 
-import config
-import dataset
-import extractor
-import models
-import utils
-
-logging.getLogger("flwr").setLevel(logging.INFO)
+from artefatos import atomic_json, atomic_write
+from federado_dados import load_real_split
+from federado_gerador import device_for
+from federado_modelo import build_model, classifier_spec, evaluate, get_weights, loader, set_weights
 
 
-def weighted_average(metrics: List[Tuple[int, Metrics]]) -> Metrics:
-    """Média ponderada das métricas dos clientes (Acurácia, Balanced Acc, F1-Score)."""
-    examples = [num_examples for num_examples, m in metrics if "accuracy" in m]
-    total_examples = sum(examples)
+class StrictFedAvg(FedAvg):
+    """Uma rodada com falha interrompe o experimento e fica registrada nas métricas."""
+    def __init__(self, record_round, on_evaluate_success, aggregation="fedavg",
+                 num_clients=1, feddyn_alpha=0.01, **kwargs):
+        super().__init__(accept_failures=False, **kwargs)
+        self.record_round = record_round
+        self.on_evaluate_success = on_evaluate_success
+        self.aggregation = aggregation
+        self.num_clients = num_clients
+        self.feddyn_alpha = float(feddyn_alpha)
+        self.current_weights = (parameters_to_ndarrays(kwargs["initial_parameters"])
+                                if "initial_parameters" in kwargs else None)
+        self.feddyn_h = ([np.zeros_like(w) for w in self.current_weights]
+                         if self.current_weights is not None else None)
 
-    if total_examples == 0:
-        return {"accuracy": 0.0, "balanced_accuracy": 0.0, "f1_macro": 0.0}
+    def aggregate_fit(self, server_round, results, failures):
+        if failures or not results:
+            self.record_round(server_round, {"status": "failed", "fit_clients": len(results),
+                                             "fit_failures": len(failures)})
+            raise RuntimeError(f"Rodada {server_round} rejeitada: {len(results)} resultados e "
+                               f"{len(failures)} falhas. Treinamento interrompido.")
+        if self.aggregation in ("fednova", "feddyn") and self.current_weights is not None:
+            client_weights = [parameters_to_ndarrays(res.parameters) for _, res in results]
+            if self.aggregation == "fednova":
+                total = sum(res.num_examples for _, res in results)
+                probs = [res.num_examples / total for _, res in results]
+                taus = [max(float(res.metrics.get("tau", 1.0)), 1.0) for _, res in results]
+                tau_eff = sum(p * t for p, t in zip(probs, taus))
+                new_weights = [
+                    (w_prev + tau_eff * sum(p * (w_k[i] - w_prev) / t
+                                            for p, t, w_k in zip(probs, taus, client_weights))).astype(w_prev.dtype, copy=False)
+                    for i, w_prev in enumerate(self.current_weights)
+                ]
+            else:
+                alpha = self.feddyn_alpha
+                inv_s = 1.0 / len(client_weights)
+                inv_k = 1.0 / max(self.num_clients, len(client_weights))
+                new_weights = []
+                for i, w_prev in enumerate(self.current_weights):
+                    delta_sum = sum(w_k[i] - w_prev for w_k in client_weights)
+                    self.feddyn_h[i] = (self.feddyn_h[i] - alpha * inv_k * delta_sum).astype(w_prev.dtype, copy=False)
+                    avg_w = inv_s * sum(w_k[i] for w_k in client_weights)
+                    new_weights.append((avg_w - self.feddyn_h[i] / alpha).astype(w_prev.dtype, copy=False))
+            self.current_weights = [w.copy() for w in new_weights]
+            parameters = ndarrays_to_parameters(new_weights)
+            metrics = (self.fit_metrics_aggregation_fn([(res.num_examples, res.metrics) for _, res in results])
+                       if self.fit_metrics_aggregation_fn else {})
+        else:
+            parameters, metrics = super().aggregate_fit(server_round, results, failures)
+            if parameters is not None:
+                self.current_weights = parameters_to_ndarrays(parameters)
+        self.record_round(server_round, {"status": "trained", "fit_clients": len(results),
+                                         "fit_failures": 0, **metrics})
+        return parameters, metrics
 
-    aggregated = {}
-    for metric_name in ["accuracy", "balanced_accuracy", "f1_macro"]:
-        values = [
-            num_examples * m[metric_name]
-            for num_examples, m in metrics
-            if metric_name in m
-        ]
-        if values:
-            aggregated[metric_name] = sum(values) / total_examples
-
-    acc = aggregated.get("accuracy", 0.0) * 100
-    bal_acc = aggregated.get("balanced_accuracy", 0.0) * 100
-    f1 = aggregated.get("f1_macro", 0.0) * 100
-    print(f"\n---> [Servidor] Acurácia agregada: {acc:.2f}% | Bal Acc: {bal_acc:.2f}% | F1: {f1:.2f}%\n")
-    return aggregated
-
-
-def fit_metrics_aggregation_fn(metrics: List[Tuple[int, Metrics]]) -> Metrics:
-    """Agrega métricas reportadas no fit dos clientes (ex: loss média do DP-CVAE)."""
-    cvae_losses = [m["cvae_loss"] for _, m in metrics if "cvae_loss" in m]
-    aggregated = {}
-
-    if cvae_losses:
-        mean_cvae_loss = sum(cvae_losses) / len(cvae_losses)
-        aggregated["cvae_loss_mean"] = mean_cvae_loss
-        print(f"[Servidor] Loss média dos CVAEs locais: {mean_cvae_loss:.4f}")
-
-    return aggregated
-
-
-def _server_embedding_metadata(test_loader, image_noise_std: float) -> dict:
-    return {
-        "cache_version": 2,
-        "dataset": dataset.get_dataset_name(),
-        "num_test_examples": len(test_loader.dataset),
-        "extractor_name": config.EXTRACTOR_NAME,
-        "image_size": config.IMAGE_SIZE,
-        "embedding_dim": config.EMBEDDING_DIM,
-        "image_noise_std": image_noise_std,
-        "image_noise_seed": config.EVAL_GAUSSIAN_NOISE_SEED,
-    }
-
-
-def _get_server_embedding_loader(
-    feature_extractor,
-    test_loader,
-    device: torch.device,
-    image_noise_std: float,
-    cache_filename: str,
-):
-    cache_path = Path(config.TEST_EMBEDDINGS_CACHE_DIR) / cache_filename
-    metadata = _server_embedding_metadata(test_loader, image_noise_std)
-    return extractor.build_or_load_embedding_loader(
-        cache_path=cache_path,
-        extractor=feature_extractor,
-        image_loader=test_loader,
-        device=device,
-        metadata=metadata,
-        batch_size=config.BATCH_SIZE,
-        image_noise_std=image_noise_std,
-        image_noise_seed=config.EVAL_GAUSSIAN_NOISE_SEED,
-    )
-
-
-def get_evaluate_fn(test_loader):
-    """Retorna o callback de avaliação centralizada do servidor."""
-    cached_extractors: Dict[str, extractor.BaseFeatureExtractor] = {}
-
-    def evaluate(server_round: int, parameters: NDArrays, config_dict: dict):
-        device = utils.get_device()
-        device_key = str(device)
-
-        if device_key not in cached_extractors:
-            cached_extractors[device_key] = extractor.get_feature_extractor(
-                name=config.EXTRACTOR_NAME,
-                device=device,
-            )
-        feat_extractor = cached_extractors[device_key]
-
-        model = models.EmbeddingClassifier(
-            input_dim=feat_extractor.embedding_dim,
-            hidden_dim=config.CLASSIFIER_HIDDEN_DIM,
-            num_classes=config.NUM_CLASSES,
-        )
-        models.set_weights(model, parameters)
-
-        # Avaliação limpa (sem ruído: σ = 0.0)
-        clean_loader = _get_server_embedding_loader(
-            feat_extractor, test_loader, device, 0.0, "server_clean_test.pt"
-        )
-        loss_clean, metrics_clean = models.evaluate_classifier(
-            model, clean_loader, device, num_classes=config.NUM_CLASSES
-        )
-        acc_clean = metrics_clean["accuracy"]
-        bal_acc_clean = metrics_clean["balanced_accuracy"]
-        f1_clean = metrics_clean["f1_macro"]
-
-        # Avaliação de robustez a ruído apenas na rodada final
-        if server_round == config.NUM_SERVER_ROUNDS:
-            # Ruído Nível 1 (σ = 0.10)
-            noisy_loader_1 = _get_server_embedding_loader(
-                feat_extractor, test_loader, device, config.EVAL_GAUSSIAN_NOISE_STD1, "server_noise_008_test.pt"
-            )
-            _, metrics_noisy_1 = models.evaluate_classifier(
-                model, noisy_loader_1, device, num_classes=config.NUM_CLASSES
-            )
-            acc_n1 = metrics_noisy_1["accuracy"]
-            bal_acc_n1 = metrics_noisy_1["balanced_accuracy"]
-            f1_n1 = metrics_noisy_1["f1_macro"]
-            ret_acc_1 = (acc_n1 / acc_clean * 100) if acc_clean > 0 else 0.0
-            ret_f1_1 = (f1_n1 / f1_clean * 100) if f1_clean > 0 else 0.0
-
-            # Ruído Nível 2 (σ = 0.25)
-            noisy_loader_2 = _get_server_embedding_loader(
-                feat_extractor, test_loader, device, config.EVAL_GAUSSIAN_NOISE_STD2, "server_noise_018_test.pt"
-            )
-            _, metrics_noisy_2 = models.evaluate_classifier(
-                model, noisy_loader_2, device, num_classes=config.NUM_CLASSES
-            )
-            acc_n2 = metrics_noisy_2["accuracy"]
-            bal_acc_n2 = metrics_noisy_2["balanced_accuracy"]
-            f1_n2 = metrics_noisy_2["f1_macro"]
-            ret_acc_2 = (acc_n2 / acc_clean * 100) if acc_clean > 0 else 0.0
-            ret_f1_2 = (f1_n2 / f1_clean * 100) if f1_clean > 0 else 0.0
-
-            # Ruído Nível 3 (σ = 0.50)
-            noisy_loader_3 = _get_server_embedding_loader(
-                feat_extractor, test_loader, device, config.EVAL_GAUSSIAN_NOISE_STD3, "server_noise_026_test.pt"
-            )
-            _, metrics_noisy_3 = models.evaluate_classifier(
-                model, noisy_loader_3, device, num_classes=config.NUM_CLASSES
-            )
-            acc_n3 = metrics_noisy_3["accuracy"]
-            bal_acc_n3 = metrics_noisy_3["balanced_accuracy"]
-            f1_n3 = metrics_noisy_3["f1_macro"]
-            ret_acc_3 = (acc_n3 / acc_clean * 100) if acc_clean > 0 else 0.0
-            ret_f1_3 = (f1_n3 / f1_clean * 100) if f1_clean > 0 else 0.0
-
-            mode_info = f"Modo={config.TRAIN_MODE}"
-            if config.USE_LOCAL_DP_CVAE:
-                mode_info += f" (ε={config.TARGET_EPSILON})"
-
-            print(
-                f"\n[Servidor] Avaliação Final de Robustez | Dataset={config.DATASET} | {mode_info}\n"
-                f"  Limpo (σ=0.0): Acc={acc_clean * 100:.2f}% | Bal Acc={bal_acc_clean * 100:.2f}% | F1={f1_clean * 100:.2f}%\n"
-                f"  Ruído σ={config.EVAL_GAUSSIAN_NOISE_STD1}: Acc={acc_n1 * 100:.2f}% (Ret={ret_acc_1:.1f}%) | F1={f1_n1 * 100:.2f}% (Ret={ret_f1_1:.1f}%)\n"
-                f"  Ruído σ={config.EVAL_GAUSSIAN_NOISE_STD2}: Acc={acc_n2 * 100:.2f}% (Ret={ret_acc_2:.1f}%) | F1={f1_n2 * 100:.2f}% (Ret={ret_f1_2:.1f}%)\n"
-                f"  Ruído σ={config.EVAL_GAUSSIAN_NOISE_STD3}: Acc={acc_n3 * 100:.2f}% (Ret={ret_acc_3:.1f}%) | F1={f1_n3 * 100:.2f}% (Ret={ret_f1_3:.1f}%)"
-            )
-
-            return loss_clean, {
-                "global_accuracy": acc_clean,
-                "global_balanced_accuracy": bal_acc_clean,
-                "global_f1_macro": f1_clean,
-                # Ruído 0.10
-                "accuracy_noise_008": acc_n1,
-                "balanced_accuracy_noise_008": bal_acc_n1,
-                "f1_noise_008": f1_n1,
-                "retention_accuracy_008": ret_acc_1,
-                "retention_f1_008": ret_f1_1,
-                # Ruído 0.25
-                "accuracy_noise_018": acc_n2,
-                "balanced_accuracy_noise_018": bal_acc_n2,
-                "f1_noise_018": f1_n2,
-                "retention_accuracy_018": ret_acc_2,
-                "retention_f1_018": ret_f1_2,
-                # Ruído 0.50
-                "accuracy_noise_026": acc_n3,
-                "balanced_accuracy_noise_026": bal_acc_n3,
-                "f1_noise_026": f1_n3,
-                "retention_accuracy_026": ret_acc_3,
-                "retention_f1_026": ret_f1_3,
+    def aggregate_evaluate(self, server_round, results, failures):
+        if failures or not results:
+            self.record_round(server_round, {"status": "failed", "evaluation_clients": len(results),
+                                             "evaluation_failures": len(failures)})
+            raise RuntimeError(f"Avaliação da rodada {server_round} rejeitada: {len(results)} resultados e "
+                               f"{len(failures)} falhas.")
+        loss, _ = super().aggregate_evaluate(server_round, results, failures)
+        local_metrics = {
+            f"client_{int(result.metrics['client_id']):03d}": {
+                "num_examples": result.num_examples, "loss": result.loss,
+                **{name: value for name, value in result.metrics.items() if name != "client_id"},
             }
-
-        print(
-            f"[Servidor] Rodada {server_round}/{config.NUM_SERVER_ROUNDS} | "
-            f"Acc: {acc_clean * 100:.2f}% | Bal Acc: {bal_acc_clean * 100:.2f}% | F1: {f1_clean * 100:.2f}%"
-        )
-        return loss_clean, {
-            "global_accuracy": acc_clean,
-            "global_balanced_accuracy": bal_acc_clean,
-            "global_f1_macro": f1_clean,
+            for _, result in results
         }
-
-    return evaluate
-
-
-def server_fn(context: Context) -> ServerAppComponents:
-    """Configura e inicializa a ServerApp do Flower com FedAvg."""
-    initial_model = models.EmbeddingClassifier(
-        input_dim=config.EMBEDDING_DIM,
-        hidden_dim=config.CLASSIFIER_HIDDEN_DIM,
-        num_classes=config.NUM_CLASSES,
-    )
-    initial_parameters = ndarrays_to_parameters(models.get_weights(initial_model))
-
-    test_loader = dataset.get_server_test_loader()
-
-    strategy = FedAvg(
-        fraction_fit=config.FRACTION_FIT,
-        min_fit_clients=config.NUM_PARTITIONS,
-        min_available_clients=config.NUM_PARTITIONS,
-        fraction_evaluate=config.FRACTION_EVALUATE,
-        min_evaluate_clients=config.NUM_PARTITIONS,
-        evaluate_fn=get_evaluate_fn(test_loader=test_loader),
-        evaluate_metrics_aggregation_fn=weighted_average,
-        initial_parameters=initial_parameters,
-        fit_metrics_aggregation_fn=fit_metrics_aggregation_fn,
-    )
-
-    server_config = ServerConfig(num_rounds=config.NUM_SERVER_ROUNDS)
-    return ServerAppComponents(config=server_config, strategy=strategy)
+        self.record_round(server_round, {"client_validation": local_metrics,
+                                         "evaluation_clients": len(results), "evaluation_failures": 0})
+        self.on_evaluate_success(server_round)
+        # A perda é aditiva e pode ser ponderada. F1 e balanced accuracy ficam por cliente.
+        return loss, {}
 
 
-server_app = ServerApp(server_fn=server_fn)
+def make_server_app(cfg, root, channels, classes, run_dir):
+    def server_fn(context):
+        device = device_for(cfg)
+        torch.manual_seed(cfg["seed"])
+        random.seed(cfg["seed"])
+        net = build_model(cfg, channels, classes).to(device)
+        input_space = cfg.get("input_space", "images")
+
+        def real_loader(split):
+            if input_space == "embeddings":
+                from federado_embeddings import real_embeddings
+                inputs, labels = real_embeddings(cfg, root, split)
+            else:
+                inputs, labels = load_real_split(cfg, split, cfg["limit_eval"])
+            return loader(inputs, labels, cfg["batch_size"], input_space=input_space)
+
+        validation = real_loader("val")
+        # O teste é aberto após treino, validação centralizada e validações locais finais.
+        history = {}
+        final_parameters = None
+
+        def record_round(server_round, values):
+            history.setdefault(server_round, {"round": server_round}).update(values)
+            atomic_json(Path(run_dir) / "history.json", [history[r] for r in sorted(history)])
+
+        def evaluate_fn(server_round, parameters, config):
+            nonlocal final_parameters
+            if server_round > 0 and history.get(server_round, {}).get("status") != "trained":
+                raise RuntimeError(f"Rodada {server_round} não teve agregação bem-sucedida.")
+            set_weights(net, parameters)
+            if server_round == cfg["rounds"]:
+                final_parameters = [array.copy() for array in parameters]
+            loss, metrics = evaluate(net, validation, device)
+            record = {"val_loss": loss, **{f"val_{name}": value for name, value in metrics.items()}}
+            if server_round == 0:
+                record["status"] = "initial"
+            record_round(server_round, record)
+            return loss, metrics
+
+        def on_evaluate_success(server_round):
+            if server_round != cfg["rounds"]:
+                return
+            if final_parameters is None:
+                raise RuntimeError("Pesos globais finais ainda não foram avaliados após a agregação")
+            set_weights(net, final_parameters)
+            test = real_loader("test")
+            test_loss, test_metrics = evaluate(net, test, device)
+            final_metrics = {"test_loss": test_loss,
+                             **{f"test_{name}": value for name, value in test_metrics.items()}}
+            if cfg.get("robustness", {}).get("enabled", False):
+                from federado_robustez import evaluate_robustness
+                final_metrics["robustness"] = evaluate_robustness(net, cfg, root, test_loss, test_metrics)
+            checkpoint = {"state_dict": {k: v.detach().cpu() for k, v in net.state_dict().items()},
+                          "channels": channels, "classes": classes,
+                          "width": cfg["classifier_width"], "config": cfg,
+                          "model_spec": classifier_spec(cfg, channels, classes)}
+            atomic_write(Path(run_dir) / "classifier.pt", lambda fh: torch.save(checkpoint, fh))
+            atomic_json(Path(run_dir) / "metric.json", final_metrics)
+            record_round(server_round, {"status": "completed", **final_metrics})
+
+        strategy = StrictFedAvg(record_round=record_round, on_evaluate_success=on_evaluate_success,
+            aggregation=cfg.get("aggregation", "fedavg"),
+            num_clients=cfg["num_clients"], feddyn_alpha=cfg.get("feddyn_alpha", 0.01),
+            initial_parameters=ndarrays_to_parameters(get_weights(net)),
+            fraction_fit=cfg["fraction_fit"], min_fit_clients=max(1, int(cfg["num_clients"] * cfg["fraction_fit"])),
+            min_available_clients=cfg["num_clients"], fraction_evaluate=1.0,
+            min_evaluate_clients=cfg["num_clients"],
+            evaluate_fn=evaluate_fn, on_fit_config_fn=lambda r: {"server_round": r},
+            fit_metrics_aggregation_fn=lambda results: {"train_loss": sum(n * m["train_loss"] for n, m in results)
+                                                       / sum(n for n, _ in results)},
+            evaluate_metrics_aggregation_fn=lambda results: {})
+        return ServerAppComponents(strategy=strategy, config=ServerConfig(num_rounds=cfg["rounds"]))
+    return ServerApp(server_fn=server_fn)
