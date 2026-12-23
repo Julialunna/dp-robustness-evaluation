@@ -3,6 +3,7 @@
   "dataset": "pathmnist", "size": 64, "data": "dataset",
   "output": "./dino_cvae_fedavg", "auto_download": true, "use_synthetic": true,
   "input_space": "embeddings",
+  "aggregation": "fedavg", "fedprox_mu": 0.01, "feddyn_alpha": 0.01,
   "seed": 42, "num_clients": 5, "partition": "dirichlet", "alpha": 1.0,
   "min_client_size": 2, "limit_train": 0, "limit_eval": 0,
   "device": "mps", "rounds": 20, "fraction_fit": 1.0,

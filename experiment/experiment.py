@@ -83,8 +83,10 @@ def flat_metrics(stats):
                     out[f"{tag}_{name}_std"] = round(cond[name]["std"], 6)
         for name, metric in robustness.get("overall", {}).items():
             out[f"{robustness['dataset']}_overall_{name}"] = round(metric["mean"], 6)
+            out[f"overall_{name}"] = round(metric["mean"], 6)
             if metric["std"] is not None:
                 out[f"{robustness['dataset']}_overall_{name}_std"] = round(metric["std"], 6)
+                out[f"overall_{name}_std"] = round(metric["std"], 6)
     return out
 
 
@@ -111,7 +113,7 @@ def format_summary_table(stats, aggregation=None):
         robustness = stats["robustness"]
         if "dataset" in robustness:
             rows += [(f"{c['corruption']}/{c['severity']}", c) for c in robustness["conditions"]]
-            rows.append((f"{robustness['dataset']}_overall", robustness["overall"]))
+            rows.append((f"{robustness['dataset']}_all", robustness["overall"]))
         else:
             rows = [(f"sigma={c['sigma']:.2f}", c) for c in robustness["conditions"]]
     for label, row in rows:

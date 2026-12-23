@@ -3,8 +3,8 @@
 Arquivo esperado: <data>/<flag>_<size>.npz, no formato oficial do MedMNIST:
   train_images (N, H, W) ou (N, H, W, C) uint8 e train_labels (N, 1); o mesmo para val_* e test_*.
 Se faltar e auto_download=True, baixa o espelho comunitário fixado por commit,
-salva o NPZ em data_dir, compartilhado entre seeds. CIFAR-10 usa 90%/10% do
-treino original para treino/validação, com divisão estratificada e seed fixa 42.
+salva o NPZ em MEDMNIST_CACHE_DIR (se definido) ou data_dir, compartilhado entre seeds.
+CIFAR-10 usa 90%/10% do treino original para treino/validação, com divisão estratificada e seed fixa 42.
 Os metadados vêm de <data>/metadata, de ./metadata ou das definições internas de
 PathMNIST e CIFAR-10. TissueMNIST usa o NPZ oficial com MD5 dos metadados.
 CIFAR-10-C usa os arquivos oficiais .npy em <data>/CIFAR-10-C, separados por
@@ -13,6 +13,9 @@ TissueMNIST-C aplica os operadores oficiais por lote sobre o teste limpo 224x224
 """
 import json
 import os
+import random
+import tempfile
+import time
 from copy import deepcopy
 
 import numpy as np
@@ -136,6 +139,43 @@ def _converter_split_hf(rows, split, expected, *, size=64, n_classes=9, image_ke
     return images, labels
 
 
+def _baixar_cifar10_torchvision(target):
+    """Fallback oficial da Univ. de Toronto caso o Hugging Face retorne 429 Too Many Requests."""
+    from torchvision.datasets import CIFAR10
+
+    print("[Fallback torchvision] baixando CIFAR-10 direto de cs.toronto.edu...", flush=True)
+    with tempfile.TemporaryDirectory() as tmp:
+        tr_full = CIFAR10(root=tmp, train=True, download=True)
+        te_full = CIFAR10(root=tmp, train=False, download=True)
+        x_all = np.asarray(tr_full.data, dtype=np.uint8)
+        y_all = np.asarray(tr_full.targets, dtype=np.int64)
+        x_test = np.asarray(te_full.data, dtype=np.uint8)
+        y_test = np.asarray(te_full.targets, dtype=np.int64)
+    rng = np.random.default_rng(42)
+    train_idx, val_idx = [], []
+    for cls in range(10):
+        idx = rng.permutation(np.flatnonzero(y_all == cls))
+        nv = len(idx) // 10
+        val_idx.append(idx[:nv])
+        train_idx.append(idx[nv:])
+    tr_i = np.sort(np.concatenate(train_idx))
+    va_i = np.sort(np.concatenate(val_idx))
+    arrays = {
+        "source_repo": np.asarray("torchvision:CIFAR10"),
+        "source_revision": np.asarray("fallback"),
+        "split_seed": np.asarray(42),
+        "train_images": x_all[tr_i],
+        "train_labels": y_all[tr_i, None],
+        "val_images": x_all[va_i],
+        "val_labels": y_all[va_i, None],
+        "test_images": x_test,
+        "test_labels": y_test[:, None],
+    }
+    print(f"[Fallback torchvision] salvando {target}...", flush=True)
+    atomic_write(target, lambda fh: np.savez_compressed(fh, **arrays))
+    print(f"[ok] {target} (CIFAR-10 preparado via torchvision)", flush=True)
+
+
 def _baixar_huggingface(flag, size, target):
     if (flag, size) == ("pathmnist", 64):
         source, image_key, n_classes = HF_PATHMNIST, "image", 9
@@ -147,8 +187,30 @@ def _baixar_huggingface(flag, size, target):
     from datasets import load_dataset
 
     repo, revision = source["repo"], source["revision"]
-    print(f"[Hugging Face] baixando {repo}@{revision}...", flush=True)
-    dataset = load_dataset(repo, revision=revision)
+    dataset = None
+    last_error = None
+    for tentativa in range(1, 5):
+        try:
+            print(f"[Hugging Face] baixando {repo}@{revision}...", flush=True)
+            dataset = load_dataset(repo, revision=revision)
+            break
+        except Exception as exc:
+            last_error = exc
+            msg = str(exc)
+            retryable = ("429" in msg or "Too Many Requests" in msg
+                         or isinstance(exc, (OSError, TimeoutError)))
+            if not retryable:
+                raise
+            if tentativa < 4:
+                espera = 10 * (2 ** (tentativa - 1)) + random.uniform(0, 5)
+                print(f"[aviso] Hugging Face retornou erro ({exc}); tentando novamente em {espera:.0f}s...", flush=True)
+                time.sleep(espera)
+    if dataset is None:
+        if (flag, size) == ("cifar10", 32):
+            print(f"[aviso] Hugging Face indisponível ({last_error}); usando fallback torchvision.", flush=True)
+            _baixar_cifar10_torchvision(target)
+            return
+        raise last_error
     arrays = {"source_repo": np.asarray(repo), "source_revision": np.asarray(revision)}
     if flag == "cifar10":
         train_val = dataset["train"].train_test_split(test_size=0.1, seed=42, stratify_by_column="label")
@@ -164,20 +226,24 @@ def _baixar_huggingface(flag, size, target):
 
 
 def caminho_npz(flag, size, data_dir, destino, auto_download=True):
-    """Procura o NPZ local; se faltar, prepara uma cópia compartilhada em data_dir."""
+    """Procura o NPZ local ou em cache compartilhado; se faltar, prepara uma cópia."""
     nome = f"{flag}_{size}.npz"
-    for d in (data_dir, destino):
+    cache_dir = os.environ.get("MEDMNIST_CACHE_DIR", "").strip()
+    search_dirs = [d for d in (data_dir, cache_dir, destino) if d]
+    for d in search_dirs:
         p = os.path.join(d, nome)
         if os.path.exists(p):
             return p
     if not auto_download:
         raise SystemExit(f"não achei {nome} em {data_dir} nem em {destino} (e o download automático está desligado)")
-    p = os.path.join(data_dir, nome)
+    target_dir = cache_dir or data_dir
+    os.makedirs(target_dir, exist_ok=True)
+    p = os.path.join(target_dir, nome)
     if flag == "tissuemnist":
         from torchvision.datasets.utils import download_url
 
         spec = metadados(flag, data_dir)["archives"][str(size)]
-        download_url(spec["url"], data_dir, filename=nome, md5=spec["md5"])
+        download_url(spec["url"], target_dir, filename=nome, md5=spec["md5"])
     else:
         _baixar_huggingface(flag, size, p)
     return p
@@ -185,14 +251,30 @@ def caminho_npz(flag, size, data_dir, destino, auto_download=True):
 
 def caminho_cifar10c(data_dir, auto_download=True):
     """Localiza a pasta dos arquivos oficiais ou baixa e extrai o conjunto uma vez."""
-    folder = os.path.join(data_dir, "CIFAR-10-C")
-    if not os.path.exists(os.path.join(folder, "labels.npy")):
-        if not auto_download:
-            raise SystemExit(f"não achei CIFAR-10-C em {folder} (e o download automático está desligado)")
-        from torchvision.datasets.utils import download_and_extract_archive
+    cache_dir = os.environ.get("MEDMNIST_CACHE_DIR", "").strip()
+    search_dirs = [d for d in (data_dir, cache_dir) if d]
+    for d in search_dirs:
+        folder = os.path.join(d, "CIFAR-10-C")
+        if os.path.exists(os.path.join(folder, "labels.npy")):
+            return folder
+    target_dir = cache_dir or data_dir
+    folder = os.path.join(target_dir, "CIFAR-10-C")
+    if not auto_download:
+        raise SystemExit(f"não achei CIFAR-10-C em {folder} (e o download automático está desligado)")
+    from torchvision.datasets.utils import download_and_extract_archive
 
-        download_and_extract_archive("https://zenodo.org/records/2535967/files/CIFAR-10-C.tar",
-                                     data_dir, md5="56bf5dcef84df0e2308c6dcbcbbd8499")
+    os.makedirs(target_dir, exist_ok=True)
+    for tentativa in range(1, 4):
+        try:
+            download_and_extract_archive("https://zenodo.org/records/2535967/files/CIFAR-10-C.tar",
+                                         target_dir, md5="56bf5dcef84df0e2308c6dcbcbbd8499")
+            break
+        except (OSError, TimeoutError) as exc:
+            if tentativa == 3:
+                raise
+            espera = 10 * tentativa + random.uniform(0, 5)
+            print(f"[aviso] falha ao baixar CIFAR-10-C ({exc}); tentando novamente em {espera:.0f}s...", flush=True)
+            time.sleep(espera)
     return folder
 
 
